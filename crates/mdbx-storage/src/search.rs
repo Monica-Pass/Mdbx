@@ -2,8 +2,9 @@ use mdbx_core::model::EntryType;
 
 #[cfg(test)]
 use mdbx_core::model::Project;
-use rusqlite::params;
 use rusqlite::OptionalExtension;
+use rusqlite::{params, params_from_iter};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::connection::VaultConnection;
 use crate::error::{StorageError, StorageResult};
@@ -11,7 +12,6 @@ use crate::repo::commit_ctx::CommitContext;
 use crate::repo::project::ProjectRepo;
 
 type SearchRow = (String, Vec<u8>, Option<Vec<u8>>, String);
-type RankedSearchRow = (String, Vec<u8>, Option<Vec<u8>>, String, f64);
 
 /// 搜索结果条目。
 #[derive(Debug, Clone)]
@@ -113,6 +113,7 @@ impl SearchService {
 
     /// 批量重建所有项目的 FTS 索引。
     pub fn rebuild_fts_index(conn: &VaultConnection) -> StorageResult<u32> {
+        Self::ensure_searchable(conn)?;
         Self::ensure_temp_fts(conn)?;
 
         // 清空 FTS 索引
@@ -292,7 +293,7 @@ impl SearchService {
 
     /// 全文搜索项目标题。
     ///
-    /// 使用 FTS5 进行全文检索，按相关性排序。如果 FTS5 不可用则回退到 LIKE。
+    /// 优先按 FTS5 相关性排序。索引未命中时，逐行解密标题做子串匹配。
     pub fn search_by_title(
         conn: &VaultConnection,
         query: &str,
@@ -300,97 +301,7 @@ impl SearchService {
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-
-        // 尝试 FTS5，失败则回退到 LIKE
-        let rows = match Self::search_title_fts(conn, query) {
-            Ok(results) if !results.is_empty() => results,
-            _ => Self::search_title_like(conn, query)?,
-        };
-
-        Self::enrich_results(conn, &rows)
-    }
-
-    /// FTS5 标题搜索。
-    fn search_title_fts(conn: &VaultConnection, query: &str) -> StorageResult<Vec<SearchResult>> {
-        Self::ensure_temp_fts(conn)?;
-
-        // 将用户查询转换为 FTS5 查询语法
-        let fts_query = Self::build_fts_query(query);
-
-        let mut stmt = conn
-            .inner()
-            .prepare(
-                "SELECT p.project_id, p.title_ct, p.summary_ct, p.updated_at,
-                        fts.rank
-                 FROM project_titles_fts fts
-                 JOIN projects p ON p.project_id = fts.project_id
-                 WHERE p.deleted = 0
-                   AND project_titles_fts MATCH ?1
-                 ORDER BY fts.rank
-                 LIMIT 50",
-            )
-            .map_err(StorageError::Database)?;
-
-        let rows: Vec<RankedSearchRow> = stmt
-            .query_map(params![fts_query], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })
-            .map_err(StorageError::Database)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::Database)?;
-
-        let mut results = Vec::new();
-        for (project_id, title_ct, summary_ct, updated_at, rank) in rows {
-            let title = Self::decrypt_title(conn, &project_id, &title_ct)?;
-            let summary = match summary_ct {
-                Some(bytes) => Self::decrypt_summary(conn, &project_id, &bytes)?,
-                None => String::new(),
-            };
-            results.push(SearchResult {
-                project_id,
-                title,
-                summary,
-                entry_types: Vec::new(),
-                tags: Vec::new(),
-                updated_at,
-                relevance_score: Some(-rank), // FTS5 rank 越低越好
-            });
-        }
-
-        Ok(results)
-    }
-
-    /// LIKE 回退搜索。
-    fn search_title_like(conn: &VaultConnection, query: &str) -> StorageResult<Vec<SearchResult>> {
-        let pattern = format!("%{}%", query.trim().replace('%', "\\%").replace('_', "\\_"));
-
-        let mut stmt = conn
-            .inner()
-            .prepare(
-                "SELECT project_id, title_ct, summary_ct, updated_at
-                 FROM projects
-                 WHERE deleted = 0
-                   AND CAST(title_ct AS TEXT) LIKE ?1 ESCAPE '\\'
-                 ORDER BY updated_at DESC
-                 LIMIT 50",
-            )
-            .map_err(StorageError::Database)?;
-
-        let rows: Vec<SearchRow> = stmt
-            .query_map(params![pattern], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .map_err(StorageError::Database)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::Database)?;
-
-        Self::build_results(conn, &rows)
+        Self::search_filtered(conn, Some(query), "p.deleted = 0", Vec::new(), true)
     }
 
     /// 按标签搜索项目。
@@ -416,7 +327,7 @@ impl SearchService {
             .map_err(StorageError::Database)?;
 
         let results = Self::build_results(conn, &rows)?;
-        Self::enrich_results(conn, &results)
+        Self::enrich_results(conn, results)
     }
 
     /// 按 entry 类型搜索。
@@ -447,7 +358,7 @@ impl SearchService {
             .map_err(StorageError::Database)?;
 
         let results = Self::build_results(conn, &rows)?;
-        Self::enrich_results(conn, &results)
+        Self::enrich_results(conn, results)
     }
 
     /// 按更新时间范围搜索。
@@ -480,7 +391,7 @@ impl SearchService {
             .map_err(StorageError::Database)?;
 
         let results = Self::build_results(conn, &rows)?;
-        Self::enrich_results(conn, &results)
+        Self::enrich_results(conn, results)
     }
 
     /// 组合搜索：标题 + 标签 + entry 类型 + 时间范围。
@@ -494,24 +405,8 @@ impl SearchService {
         date_from: Option<&str>,
         date_to: Option<&str>,
     ) -> StorageResult<Vec<SearchResult>> {
-        // 构建动态查询
-        let mut conditions: Vec<String> = Vec::new();
-        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-        // 基础条件
-        conditions.push("p.deleted = 0".to_string());
-
-        // FTS 标题搜索
-        let use_fts = title_query.map(|q| !q.trim().is_empty()).unwrap_or(false);
-        if use_fts {
-            Self::ensure_temp_fts(conn)?;
-            let fts_query = Self::build_fts_query(title_query.unwrap());
-            conditions.push(format!(
-                "p.project_id IN (SELECT project_id FROM project_titles_fts WHERE project_titles_fts MATCH ?{})",
-                param_values.len() + 1
-            ));
-            param_values.push(Box::new(fts_query));
-        }
+        let mut conditions = vec!["p.deleted = 0".to_string()];
+        let mut param_values = Vec::new();
 
         // 标签筛选
         if let Some(t) = tag {
@@ -520,7 +415,7 @@ impl SearchService {
                     "p.project_id IN (SELECT project_id FROM project_tags WHERE tag = ?{})",
                     param_values.len() + 1
                 ));
-                param_values.push(Box::new(t.trim().to_lowercase()));
+                param_values.push(t.trim().to_lowercase());
             }
         }
 
@@ -530,48 +425,142 @@ impl SearchService {
                 "p.project_id IN (SELECT project_id FROM entries WHERE deleted = 0 AND entry_type = ?{})",
                 param_values.len() + 1
             ));
-            param_values.push(Box::new(et.to_string()));
+            param_values.push(et.to_string());
         }
 
         // 时间范围
         if let Some(from) = date_from {
             conditions.push(format!("p.updated_at >= ?{}", param_values.len() + 1));
-            param_values.push(Box::new(from.to_string()));
+            param_values.push(from.to_string());
         }
         if let Some(to) = date_to {
             conditions.push(format!("p.updated_at <= ?{}", param_values.len() + 1));
-            param_values.push(Box::new(to.to_string()));
+            param_values.push(to.to_string());
         }
 
-        let where_clause = conditions.join(" AND ");
-        let sql = format!(
-            "SELECT p.project_id, p.title_ct, p.summary_ct, p.updated_at
-             FROM projects p
-             WHERE {}
-             ORDER BY p.updated_at DESC
-             LIMIT 50",
-            where_clause
-        );
+        Self::search_filtered(
+            conn,
+            title_query,
+            &conditions.join(" AND "),
+            param_values,
+            false,
+        )
+    }
 
-        let mut stmt = conn.inner().prepare(&sql).map_err(StorageError::Database)?;
+    fn search_filtered(
+        conn: &VaultConnection,
+        title: Option<&str>,
+        filters: &str,
+        mut values: Vec<String>,
+        ranked: bool,
+    ) -> StorageResult<Vec<SearchResult>> {
+        Self::ensure_searchable(conn)?;
+        let query = title.map(str::trim).filter(|q| !q.is_empty());
+        if let Some(text) = query {
+            let fts_query = Self::build_fts_query(text);
+            if !fts_query.is_empty() {
+                values.push(fts_query);
+                let indexed = Self::search_index(conn, filters, &values, ranked);
+                values.pop();
+                match indexed {
+                    Ok(rows) if !rows.is_empty() => return Self::enrich_results(conn, rows),
+                    Ok(_) => (),
+                    Err(StorageError::Database(rusqlite::Error::SqliteFailure(
+                        _,
+                        Some(message),
+                    ))) if message.contains("no such module: fts5")
+                        || message.contains("fts5: syntax error")
+                        || message.contains("unterminated string") => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
 
-        // 转换参数为引用
-        let param_refs: Vec<&dyn rusqlite::types::ToSql> =
-            param_values.iter().map(|p| p.as_ref()).collect();
+        // Apply LIMIT after matching. Only decrypt summaries for returned rows.
+        let needle = query.map(str::to_lowercase);
+        let mut stmt = conn.inner().prepare_cached(&format!(
+            "SELECT p.project_id, p.title_ct, p.summary_ct, p.updated_at, NULL
+             FROM projects p WHERE {filters} ORDER BY p.updated_at DESC, p.project_id DESC"
+        ))?;
+        let rows = stmt.query(params_from_iter(&values))?;
+        let results = Self::read_search_rows(conn, rows, needle.as_deref())?;
+        Self::enrich_results(conn, results)
+    }
 
-        let rows: Vec<SearchRow> = stmt
-            .query_map(param_refs.as_slice(), |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })
-            .map_err(StorageError::Database)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::Database)?;
+    fn search_index(
+        conn: &VaultConnection,
+        filters: &str,
+        values: &[String],
+        ranked: bool,
+    ) -> StorageResult<Vec<SearchResult>> {
+        Self::ensure_temp_fts(conn)?;
+        let (score, order) = if ranked {
+            ("-fts.rank", "fts.rank")
+        } else {
+            ("NULL", "p.updated_at DESC")
+        };
+        let mut stmt = conn.inner().prepare_cached(&format!(
+            "SELECT p.project_id, p.title_ct, p.summary_ct, p.updated_at, {score}
+             FROM project_titles_fts fts JOIN projects p ON p.project_id = fts.project_id
+             WHERE {filters} AND project_titles_fts MATCH ?{}
+             ORDER BY {order} LIMIT 50",
+            values.len()
+        ))?;
+        let rows = stmt.query(params_from_iter(values))?;
+        Self::read_search_rows(conn, rows, None)
+    }
 
-        // 填充每个结果的 entry_types 和 tags
-        let results = Self::build_results(conn, &rows)?;
-        let enriched = Self::enrich_results(conn, &results)?;
+    fn read_search_rows(
+        conn: &VaultConnection,
+        mut rows: rusqlite::Rows<'_>,
+        needle: Option<&str>,
+    ) -> StorageResult<Vec<SearchResult>> {
+        let mut results = Vec::new();
+        while let Some(row) = rows.next()? {
+            let project_id: String = row.get(0)?;
+            let mut title = Self::decrypt_title(conn, &project_id, &row.get::<_, Vec<u8>>(1)?)?;
+            if let Some(text) = needle {
+                let lowered = Zeroizing::new(title.to_lowercase());
+                if !lowered.contains(text) {
+                    title.zeroize();
+                    continue;
+                }
+            }
+            let summary = match row.get::<_, Option<Vec<u8>>>(2)? {
+                Some(bytes) => Self::decrypt_summary(conn, &project_id, &bytes)?,
+                None => String::new(),
+            };
+            results.push(SearchResult {
+                project_id,
+                title,
+                summary,
+                entry_types: Vec::new(),
+                tags: Vec::new(),
+                updated_at: row.get(3)?,
+                relevance_score: row.get(4)?,
+            });
+            if results.len() == 50 {
+                break;
+            }
+        }
+        Ok(results)
+    }
 
-        Ok(enriched)
+    fn ensure_searchable(conn: &VaultConnection) -> StorageResult<()> {
+        if conn.keyring().is_none()
+            && (crate::vault_header_integrity::check(conn)?
+                == crate::vault_header_integrity::VaultHeaderIntegrityStatus::UnverifiedLocked
+                || conn.inner().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM unlock_methods)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?)
+        {
+            return Err(StorageError::Validation(
+                "unlock the vault before searching".into(),
+            ));
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -583,7 +572,9 @@ impl SearchService {
         project_id: &str,
         title_ct: &[u8],
     ) -> StorageResult<String> {
-        let plaintext = ProjectRepo::decrypt_metadata(conn, project_id, "title", title_ct)?;
+        let plaintext = Zeroizing::new(ProjectRepo::decrypt_metadata(
+            conn, project_id, "title", title_ct,
+        )?);
         Ok(String::from_utf8_lossy(&plaintext).to_string())
     }
 
@@ -592,7 +583,9 @@ impl SearchService {
         project_id: &str,
         summary_ct: &[u8],
     ) -> StorageResult<String> {
-        let plaintext = ProjectRepo::decrypt_metadata(conn, project_id, "summary", summary_ct)?;
+        let plaintext = Zeroizing::new(ProjectRepo::decrypt_metadata(
+            conn, project_id, "summary", summary_ct,
+        )?);
         Ok(String::from_utf8_lossy(&plaintext).to_string())
     }
 
@@ -600,6 +593,7 @@ impl SearchService {
         conn: &VaultConnection,
         rows: &[SearchRow],
     ) -> StorageResult<Vec<SearchResult>> {
+        Self::ensure_searchable(conn)?;
         let mut results = Vec::new();
         for (project_id, title_ct, summary_ct, updated_at) in rows {
             let title = Self::decrypt_title(conn, project_id, title_ct)?;
@@ -623,42 +617,42 @@ impl SearchService {
     /// 为搜索结果填充 entry_types 和 tags。
     fn enrich_results(
         conn: &VaultConnection,
-        results: &[SearchResult],
+        mut results: Vec<SearchResult>,
     ) -> StorageResult<Vec<SearchResult>> {
-        let mut enriched = Vec::new();
-        for r in results {
-            let entry_types =
-                Self::get_project_entry_types(conn, &r.project_id).unwrap_or_default();
-            let tags = Self::list_tags(conn, &r.project_id).unwrap_or_default();
-            let mut result = r.clone();
-            result.entry_types = entry_types;
-            result.tags = tags;
-            enriched.push(result);
+        if results.is_empty() {
+            return Ok(results);
         }
-        Ok(enriched)
-    }
-
-    /// 获取项目的所有 entry 类型。
-    fn get_project_entry_types(
-        conn: &VaultConnection,
-        project_id: &str,
-    ) -> StorageResult<Vec<String>> {
-        let mut stmt = conn
-            .inner()
-            .prepare(
-                "SELECT DISTINCT entry_type FROM entries
-                 WHERE project_id = ?1 AND deleted = 0
-                 ORDER BY entry_type",
-            )
-            .map_err(StorageError::Database)?;
-
-        let types: Vec<String> = stmt
-            .query_map(params![project_id], |row| row.get(0))
-            .map_err(StorageError::Database)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::Database)?;
-
-        Ok(types)
+        // Every caller caps its page at 50 or 100 projects. Bind IDs once for
+        // both sets and keep the original relevance or date ordering.
+        let ids = results
+            .iter()
+            .map(|result| result.project_id.clone())
+            .collect::<Vec<_>>();
+        let positions = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (id.as_str(), index))
+            .collect::<std::collections::HashMap<_, _>>();
+        let slots = (1..=ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut stmt = conn.inner().prepare_cached(&format!(
+            "SELECT DISTINCT project_id, 0, entry_type FROM entries WHERE deleted = 0 AND project_id IN ({slots})
+             UNION ALL SELECT project_id, 1, tag FROM project_tags WHERE project_id IN ({slots})
+             ORDER BY 1, 2, 3"
+        ))?;
+        let mut rows = stmt.query(params_from_iter(&ids))?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let result = &mut results[positions[id.as_str()]];
+            if row.get::<_, bool>(1)? {
+                result.tags.push(row.get(2)?);
+            } else {
+                result.entry_types.push(row.get(2)?);
+            }
+        }
+        Ok(results)
     }
 
     /// 将用户查询转换为 FTS5 查询语法。
@@ -780,6 +774,52 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn encrypted_title_search_without_index_respects_filters_and_lock() {
+        let (mut conn, ctx) = setup();
+        crate::unlock::UnlockService::setup_password(&mut conn, "search test").unwrap();
+        let project = create_project_with_entry(
+            &conn,
+            &ctx,
+            "我的中文账户 GitHub 50%_",
+            EntryType::Login,
+            "a",
+            "b",
+        );
+        SearchService::add_tag(&conn, &project.project_id, "work").unwrap();
+        ProjectRepo::create(&conn, &ctx, "中文账户", None, None).unwrap();
+        for query in ["ITHub", "%_"] {
+            let rows = SearchService::search_by_title(&conn, query).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].project_id, project.project_id);
+            assert_eq!(rows[0].entry_types, ["login"]);
+            assert_eq!(rows[0].tags, ["work"]);
+        }
+        let rows = SearchService::search(
+            &conn,
+            Some("中文"),
+            Some("work"),
+            Some(EntryType::Login),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].project_id, project.project_id);
+        assert!(
+            SearchService::search(&conn, Some("中文"), Some("other"), None, None, None)
+                .unwrap()
+                .is_empty()
+        );
+        SearchService::rebuild_fts_index(&conn).unwrap();
+        assert!(SearchService::search_by_title(&conn, "GitHub").unwrap()[0]
+            .relevance_score
+            .is_some());
+        conn.clear_session();
+        assert!(SearchService::search_by_title(&conn, "GitHub").is_err());
+        assert!(SearchService::search(&conn, Some("中文"), None, None, None, None).is_err());
+    }
+
+    #[test]
     fn test_index_and_search_title() {
         let (conn, ctx) = setup();
         let p = create_project_with_entry(
@@ -801,8 +841,6 @@ mod tests {
     fn test_search_title_no_match() {
         let (conn, ctx) = setup();
         create_project_with_entry(&conn, &ctx, "Bank Account", EntryType::Login, "bob", "pass");
-        // 没有索引，FTS 查不到 → 回退 LIKE 可能查到
-        // 无索引 + 精确查询
         let results = SearchService::search_by_title(&conn, "NonexistentXYZ").unwrap();
         assert!(results.is_empty());
     }

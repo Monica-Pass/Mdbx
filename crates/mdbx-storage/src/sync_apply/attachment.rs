@@ -5,8 +5,10 @@ use rusqlite::params;
 use mdbx_core::model::ConflictObjectType;
 
 use crate::connection::VaultConnection;
-use crate::error::StorageResult;
-use crate::repo::{CommitContext, CommitGraphRepo, ConflictRepo, ObjectVersionRepo, TombstoneRepo};
+use crate::error::{StorageError, StorageResult};
+use crate::repo::{
+    AttachmentRepo, CommitContext, CommitGraphRepo, ConflictRepo, ObjectVersionRepo, TombstoneRepo,
+};
 use crate::sync_state::{AttachmentChunkRow, AttachmentRow};
 
 use super::{commit_graph_apply, commit_graph_apply::ObjectDecision, object_merge_apply};
@@ -203,22 +205,36 @@ fn merge_or_record_attachment_conflict(
     {
         structural_conflicts.push("entry_id".to_string());
     }
-    if object_merge_apply::merge_value(
-        &base_row.file_name_ct,
-        &local_row.file_name_ct,
-        &incoming.file_name_ct,
-    )
-    .is_none()
-    {
+    let file_name_ct = object_merge_apply::merge_ciphertext(
+        Some(&base_row.file_name_ct),
+        Some(&local_row.file_name_ct),
+        Some(&incoming.file_name_ct),
+        |value| {
+            AttachmentRepo::decrypt_attachment_field(
+                conn,
+                &incoming.attachment_id,
+                "file_name",
+                value,
+            )
+        },
+    )?;
+    if file_name_ct.is_none() {
         structural_conflicts.push("file_name_ct".to_string());
     }
-    if object_merge_apply::merge_value(
-        &base_row.media_type_ct,
-        &local_row.media_type_ct,
-        &incoming.media_type_ct,
-    )
-    .is_none()
-    {
+    let media_type_ct = object_merge_apply::merge_ciphertext(
+        base_row.media_type_ct.as_deref(),
+        local_row.media_type_ct.as_deref(),
+        incoming.media_type_ct.as_deref(),
+        |value| {
+            AttachmentRepo::decrypt_attachment_field(
+                conn,
+                &incoming.attachment_id,
+                "media_type",
+                value,
+            )
+        },
+    )?;
+    if media_type_ct.is_none() {
         structural_conflicts.push("media_type_ct".to_string());
     }
 
@@ -259,6 +275,10 @@ fn merge_or_record_attachment_conflict(
             incoming,
             local_commit_id,
             incoming_commit_id,
+            file_name_ct: file_name_ct
+                .flatten()
+                .ok_or_else(|| StorageError::Validation("missing attachment name".into()))?,
+            media_type_ct: media_type_ct.flatten(),
             use_incoming_content: replace_incoming_chunks,
         },
     )?;
@@ -279,6 +299,8 @@ fn apply_merged_attachment(
         incoming,
         local_commit_id,
         incoming_commit_id,
+        file_name_ct,
+        media_type_ct,
         use_incoming_content,
     } = input;
     let mut parents = vec![local_commit_id.to_string()];
@@ -323,18 +345,8 @@ fn apply_merged_attachment(
             .unwrap_or_else(|| local.project_id.clone()),
             object_merge_apply::merge_value(&base.entry_id, &local.entry_id, &incoming.entry_id)
                 .unwrap_or_else(|| local.entry_id.clone()),
-            object_merge_apply::merge_value(
-                &base.file_name_ct,
-                &local.file_name_ct,
-                &incoming.file_name_ct,
-            )
-            .unwrap_or_else(|| local.file_name_ct.clone()),
-            object_merge_apply::merge_value(
-                &base.media_type_ct,
-                &local.media_type_ct,
-                &incoming.media_type_ct,
-            )
-            .unwrap_or_else(|| local.media_type_ct.clone()),
+            file_name_ct,
+            media_type_ct,
             content_source.storage_mode,
             content_source.content_hash,
             content_source.original_size as i64,
@@ -393,6 +405,8 @@ struct AttachmentMergeInput<'a> {
     incoming: &'a AttachmentRow,
     local_commit_id: &'a str,
     incoming_commit_id: &'a str,
+    file_name_ct: &'a [u8],
+    media_type_ct: Option<&'a [u8]>,
     use_incoming_content: bool,
 }
 

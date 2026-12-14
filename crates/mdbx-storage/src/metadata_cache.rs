@@ -36,22 +36,12 @@ struct CachedTitle {
     weight: usize,
 }
 
+#[derive(Default)]
 pub(crate) struct MetadataCache {
     entries: HashMap<CacheKey, CachedTitle>,
     order: VecDeque<CacheKey>,
     deadline: Option<Instant>,
     stats: MetadataCacheStats,
-}
-
-impl Default for MetadataCache {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            deadline: None,
-            stats: MetadataCacheStats::default(),
-        }
-    }
 }
 
 impl MetadataCache {

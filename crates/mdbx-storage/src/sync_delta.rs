@@ -14,7 +14,8 @@ use crate::sync_state::{
     load_object_relation_rows, load_project_rows, load_project_tag_set_rows,
     load_purge_receipt_rows, load_security_audit_event_rows, load_sync_state_extensions,
     load_tiga_policy_exception_rows, load_tiga_policy_override_rows, load_tiga_vault_state,
-    load_tombstone_acknowledgement_rows, load_tombstone_rows, SyncStatePayload, SYNC_STATE_FORMAT,
+    load_tombstone_acknowledgement_rows, load_tombstone_rows, StateSelection, SyncStatePayload,
+    SYNC_STATE_FORMAT,
 };
 use crate::tiga_policy::{optional_integrity_tag, verify_optional_integrity_tag};
 
@@ -593,123 +594,92 @@ fn collect_delta_body(
     conn: &VaultConnection,
     mutations: &BTreeMap<(String, String), PendingMutation>,
 ) -> StorageResult<SyncDeltaBody> {
-    let project_ids = selected_ids(mutations, "project")
-        .into_iter()
-        .chain(selected_ids(mutations, "collection-profile"))
-        .collect::<BTreeSet<_>>();
-    let entry_ids = selected_ids(mutations, "entry");
-    let relation_ids = selected_ids(mutations, "object-relation");
-    let label_ids = selected_ids(mutations, "object-label");
-    let assignment_ids = selected_ids(mutations, "object-label-assignment");
-    let attachment_ids = selected_ids(mutations, "attachment");
-    let tag_project_ids = selected_ids(mutations, "project-tags");
-    let tombstone_ids = selected_ids(mutations, "tombstone");
-    let acknowledgement_ids = selected_ids(mutations, "tombstone-ack");
-    let purge_ids = selected_ids(mutations, "purge-receipt");
-    let branch_ids = selected_ids(mutations, "branch");
+    let kinds: BTreeSet<_> = mutations.keys().map(|(kind, _)| kind.as_str()).collect();
     let device_ids = selected_ids(mutations, "device-head");
-    let override_ids = selected_ids(mutations, "tiga-override");
-    let exception_ids = selected_ids(mutations, "tiga-exception");
-    let audit_ids = selected_ids(mutations, "security-audit");
-    let extension_ids = selected_ids(mutations, "sync-extension");
-
-    let extensions = if extension_ids.is_empty() {
+    let projects_changed = kinds.contains("project") || kinds.contains("collection-profile");
+    let extensions = if !kinds.contains("sync-extension") {
         BTreeMap::new()
     } else {
-        load_sync_state_extensions(conn)?
-            .into_iter()
-            .filter(|(key, _)| extension_ids.contains(key))
-            .collect()
+        load_sync_state_extensions(conn, StateSelection::Pending)?
     };
 
     let state = SyncStatePayload {
         format: SYNC_STATE_FORMAT.to_string(),
         extensions,
-        key_epoch_state: if selected_ids(mutations, "key-epochs").is_empty() {
+        key_epoch_state: if !kinds.contains("key-epochs") {
             None
         } else {
             Some(load_key_epoch_state(conn)?)
         },
-        tiga_vault_state: if selected_ids(mutations, "vault-meta").is_empty() {
+        tiga_vault_state: if !kinds.contains("vault-meta") {
             None
         } else {
             Some(load_tiga_vault_state(conn)?)
         },
-        tiga_policy_overrides: load_selected(
-            !override_ids.is_empty(),
-            || load_tiga_policy_override_rows(conn),
-            |row| override_ids.contains(&compound_id(&row.scope_type, &row.scope_id)),
-        )?,
-        tiga_policy_exceptions: load_selected(
-            !exception_ids.is_empty(),
-            || load_tiga_policy_exception_rows(conn),
-            |row| exception_ids.contains(&row.exception_id),
-        )?,
-        security_audit_events: load_selected(
-            !audit_ids.is_empty(),
-            || load_security_audit_event_rows(conn),
-            |row| audit_ids.contains(&row.event_id),
-        )?,
-        projects: load_selected_rows(
-            !project_ids.is_empty(),
-            || load_project_rows(conn),
-            |row| project_ids.contains(&row.project_id),
-        )?,
-        entries: load_selected_rows(
-            !entry_ids.is_empty(),
-            || load_entry_rows(conn),
-            |row| entry_ids.contains(&row.entry_id),
-        )?,
-        object_relations: load_selected(
-            !relation_ids.is_empty(),
-            || load_object_relation_rows(conn),
-            |row| relation_ids.contains(&row.relation_id),
-        )?,
-        object_labels: load_selected(
-            !label_ids.is_empty(),
-            || load_object_label_rows(conn),
-            |row| label_ids.contains(&row.label_id),
-        )?,
-        object_label_assignments: load_selected(
-            !assignment_ids.is_empty(),
-            || load_object_label_assignment_rows(conn),
-            |row| assignment_ids.contains(&row.assignment_id),
-        )?,
-        attachments: load_selected_rows(
-            !attachment_ids.is_empty(),
-            || load_attachment_rows(conn),
-            |row| attachment_ids.contains(&row.attachment_id),
-        )?,
-        attachment_chunks: load_selected_rows(
-            !attachment_ids.is_empty(),
-            || load_attachment_chunk_rows(conn),
-            |row| attachment_ids.contains(&row.attachment_id),
-        )?,
-        project_tags: load_selected(
-            !tag_project_ids.is_empty(),
-            || load_project_tag_set_rows(conn),
-            |row| tag_project_ids.contains(&row.project_id),
-        )?,
-        tombstones: load_selected(
-            !tombstone_ids.is_empty(),
-            || load_tombstone_rows(conn),
-            |row| tombstone_ids.contains(&row.tombstone_id),
-        )?,
-        tombstone_acknowledgements: load_selected(
-            !acknowledgement_ids.is_empty(),
-            || load_tombstone_acknowledgement_rows(conn),
-            |row| acknowledgement_ids.contains(&compound_id(&row.tombstone_id, &row.device_id)),
-        )?,
-        purge_receipts: load_selected(
-            !purge_ids.is_empty(),
-            || load_purge_receipt_rows(conn),
-            |row| purge_ids.contains(&row.purge_id),
-        )?,
-        branches: load_selected_rows(
-            !branch_ids.is_empty(),
-            || load_branch_rows(conn),
-            |row| branch_ids.contains(&row.branch_id),
-        )?,
+        tiga_policy_overrides: kinds
+            .contains("tiga-override")
+            .then(|| load_tiga_policy_override_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        tiga_policy_exceptions: kinds
+            .contains("tiga-exception")
+            .then(|| load_tiga_policy_exception_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        security_audit_events: kinds
+            .contains("security-audit")
+            .then(|| load_security_audit_event_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        projects: projects_changed
+            .then(|| load_project_rows(conn, StateSelection::Pending))
+            .transpose()?
+            .unwrap_or_default(),
+        entries: kinds
+            .contains("entry")
+            .then(|| load_entry_rows(conn, StateSelection::Pending))
+            .transpose()?
+            .unwrap_or_default(),
+        object_relations: kinds
+            .contains("object-relation")
+            .then(|| load_object_relation_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        object_labels: kinds
+            .contains("object-label")
+            .then(|| load_object_label_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        object_label_assignments: kinds
+            .contains("object-label-assignment")
+            .then(|| load_object_label_assignment_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        attachments: kinds
+            .contains("attachment")
+            .then(|| load_attachment_rows(conn, StateSelection::Pending))
+            .transpose()?
+            .unwrap_or_default(),
+        attachment_chunks: kinds
+            .contains("attachment")
+            .then(|| load_attachment_chunk_rows(conn, StateSelection::Pending))
+            .transpose()?
+            .unwrap_or_default(),
+        project_tags: kinds
+            .contains("project-tags")
+            .then(|| load_project_tag_set_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        tombstones: kinds
+            .contains("tombstone")
+            .then(|| load_tombstone_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        tombstone_acknowledgements: kinds
+            .contains("tombstone-ack")
+            .then(|| load_tombstone_acknowledgement_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        purge_receipts: kinds
+            .contains("purge-receipt")
+            .then(|| load_purge_receipt_rows(conn, StateSelection::Pending))
+            .transpose()?,
+        branches: kinds
+            .contains("branch")
+            .then(|| load_branch_rows(conn, StateSelection::Pending))
+            .transpose()?
+            .unwrap_or_default(),
     };
     let device_heads = load_device_heads(conn, &device_ids)?;
     let deletions = mutations
@@ -726,32 +696,6 @@ fn collect_delta_body(
         device_heads,
         deletions,
     })
-}
-
-fn load_selected<T>(
-    selected: bool,
-    load: impl FnOnce() -> StorageResult<Vec<T>>,
-    keep: impl Fn(&T) -> bool,
-) -> StorageResult<Option<Vec<T>>> {
-    if !selected {
-        return Ok(None);
-    }
-    Ok(Some(load()?.into_iter().filter(keep).collect()))
-}
-
-fn load_selected_rows<T>(
-    selected: bool,
-    load: impl FnOnce() -> StorageResult<Vec<T>>,
-    keep: impl Fn(&T) -> bool,
-) -> StorageResult<Vec<T>> {
-    if !selected {
-        return Ok(Vec::new());
-    }
-    Ok(load()?.into_iter().filter(keep).collect())
-}
-
-fn compound_id(first: &str, second: &str) -> String {
-    format!("{first}\u{1f}{second}")
 }
 
 fn load_device_heads(
@@ -1025,10 +969,132 @@ mod tests {
     }
 
     #[test]
+    fn delta_skips_unrelated_entry_payloads() {
+        let conn = setup();
+        let ctx = CommitContext::new("delta-device".to_string());
+        let project = ProjectRepo::create(&conn, &ctx, "Delta", None, None).unwrap();
+        // A TEXT sentinel cannot be decoded as a BLOB. Only the full-state
+        // reader should ever try to deserialize the unrelated row.
+        conn.inner().execute_batch(
+            "INSERT INTO entries (entry_id, project_id, entry_type, payload_ct, object_clock,
+                head_commit_id, created_at, updated_at, created_by_device_id, updated_by_device_id)
+             SELECT 'unrelated', project_id, 'login', 'sentinel', '{}', head_commit_id,
+                    created_at, updated_at, created_by_device_id, updated_by_device_id FROM projects;
+             DELETE FROM sync_delta_mutations;",
+        ).unwrap();
+        assert!(crate::sync_state::collect_sync_state(&conn).is_err());
+        let entry = crate::repo::EntryRepo::create(
+            &conn,
+            &ctx,
+            &project.project_id,
+            mdbx_core::model::EntryType::Login,
+            Some("Selected"),
+            &serde_json::json!({}),
+        )
+        .unwrap();
+        let body =
+            decode_sync_delta_body(&latest_envelope(&conn), SyncDeltaLimits::default()).unwrap();
+        assert_eq!(body.state.entries.len(), 1);
+        assert_eq!(body.state.entries[0].entry_id, entry.entry_id);
+    }
+
+    #[test]
+    #[ignore = "manual scaling benchmark with synthetic unrelated rows"]
+    fn single_edit_with_ten_thousand_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut conn = VaultConnection::create(&directory.path().join("scale.mdbx")).unwrap();
+        initialize_vault(&conn, &VaultInitParams::default()).unwrap();
+        crate::unlock::UnlockService::setup_password(&mut conn, "scale test password").unwrap();
+        let ctx = CommitContext::new("scale-device".to_string());
+        let project = ProjectRepo::create(&conn, &ctx, "Scale", None, None).unwrap();
+        let mut entry = crate::repo::EntryRepo::create(
+            &conn,
+            &ctx,
+            &project.project_id,
+            mdbx_core::model::EntryType::Login,
+            Some("Selected"),
+            &serde_json::json!({"counter":0}),
+        )
+        .unwrap();
+        // Synthetic filler is never opened. Exclude fixture creation from timing.
+        conn.inner().execute_batch(
+            "BEGIN;
+             WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<9999)
+             INSERT INTO entries (entry_id, project_id, entry_type, payload_ct, object_clock,
+                head_commit_id, created_at, updated_at, created_by_device_id, updated_by_device_id)
+             SELECT 'filler-' || n, project_id, 'login', zeroblob(2048), '{}', head_commit_id,
+                    created_at, updated_at, created_by_device_id, updated_by_device_id FROM projects, ids;
+             DELETE FROM sync_delta_mutations;
+             COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
+        ).unwrap();
+        let mut samples = Vec::new();
+        for counter in 1..=55 {
+            entry.payload_ct = serde_json::to_vec(&serde_json::json!({"counter":counter})).unwrap();
+            let start = std::time::Instant::now();
+            entry = crate::repo::EntryRepo::update(&conn, &ctx, &entry).unwrap();
+            if counter > 5 {
+                samples.push(start.elapsed().as_micros());
+            }
+        }
+        samples.sort_unstable();
+        println!(
+            "single edit 10000 rows (us) p50={} p95={}",
+            samples[24], samples[47]
+        );
+        let body =
+            decode_sync_delta_body(&latest_envelope(&conn), SyncDeltaLimits::default()).unwrap();
+        assert_eq!(body.state.entries.len(), 1);
+        assert_eq!(body.state.entries[0].head_commit_id, entry.head_commit_id);
+    }
+
+    #[test]
+    fn removing_last_tag_emits_only_the_affected_empty_set() {
+        let conn = setup();
+        let ctx = CommitContext::new("delta-device".to_string());
+        let project = ProjectRepo::create(&conn, &ctx, "Tagged", None, None).unwrap();
+        ProjectRepo::create(&conn, &ctx, "Unrelated", None, None).unwrap();
+        conn.with_immediate_transaction(|| {
+            conn.inner().execute(
+                "INSERT INTO project_tags(project_id, tag) VALUES (?1, 'last')",
+                [&project.project_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        conn.with_immediate_transaction(|| {
+            conn.inner().execute(
+                "DELETE FROM project_tags WHERE project_id = ?1",
+                [&project.project_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let body =
+            decode_sync_delta_body(&latest_envelope(&conn), SyncDeltaLimits::default()).unwrap();
+        let sets = body.state.project_tags.unwrap();
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].project_id, project.project_id);
+        assert!(sets[0].tags.is_empty());
+    }
+
+    #[test]
     fn sync_delta_collect_keeps_complete_attachment_chunk_replacement() {
         let conn = setup();
         let ctx = CommitContext::new("delta-device".to_string());
         let project = ProjectRepo::create(&conn, &ctx, "Delta project", None, None).unwrap();
+        let unrelated = AttachmentRepo::add(
+            &conn,
+            &ctx,
+            &project.project_id,
+            None,
+            "other.bin",
+            None,
+            "",
+            0,
+        )
+        .unwrap();
+        AttachmentRepo::write_inline_content(&conn, &ctx, &unrelated.attachment_id, b"other")
+            .unwrap();
         let attachment = AttachmentRepo::add(
             &conn,
             &ctx,
@@ -1272,7 +1338,7 @@ mod tests {
             body.deletions,
             vec![DeletedSyncEntity {
                 entity_kind: "tiga-override".to_string(),
-                entity_id: compound_id("vault", ""),
+                entity_id: "vault\u{1f}".to_string(),
             }]
         );
     }

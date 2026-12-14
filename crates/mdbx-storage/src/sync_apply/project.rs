@@ -6,7 +6,7 @@ use crate::connection::VaultConnection;
 use crate::error::{StorageError, StorageResult};
 use crate::repo::{
     CollectionProfileRepo, CommitContext, CommitGraphRepo, ConflictRepo, ObjectVersionRepo,
-    TombstoneRepo,
+    ProjectRepo, TombstoneRepo,
 };
 use crate::sync_state::{ProjectRow, ProjectTagSetRow};
 
@@ -203,18 +203,22 @@ fn merge_or_record_project_conflict(
     if local_row.deleted != incoming.deleted {
         structural_conflicts.push("deleted".to_string());
     }
-    if object_merge_apply::merge_value(&base_row.title_ct, &local_row.title_ct, &incoming.title_ct)
-        .is_none()
-    {
+    let title_ct = object_merge_apply::merge_ciphertext(
+        Some(&base_row.title_ct),
+        Some(&local_row.title_ct),
+        Some(&incoming.title_ct),
+        |value| ProjectRepo::decrypt_metadata(conn, &incoming.project_id, "title", value),
+    )?;
+    if title_ct.is_none() {
         structural_conflicts.push("title_ct".to_string());
     }
-    if object_merge_apply::merge_value(
-        &base_row.summary_ct,
-        &local_row.summary_ct,
-        &incoming.summary_ct,
-    )
-    .is_none()
-    {
+    let summary_ct = object_merge_apply::merge_ciphertext(
+        base_row.summary_ct.as_deref(),
+        local_row.summary_ct.as_deref(),
+        incoming.summary_ct.as_deref(),
+        |value| ProjectRepo::decrypt_metadata(conn, &incoming.project_id, "summary", value),
+    )?;
+    if summary_ct.is_none() {
         structural_conflicts.push("summary_ct".to_string());
     }
     if object_merge_apply::merge_value(&base_row.group_id, &local_row.group_id, &incoming.group_id)
@@ -275,7 +279,12 @@ fn merge_or_record_project_conflict(
         &local_row,
         incoming,
         local_commit_id,
-        incoming_commit_id,
+        (
+            title_ct
+                .flatten()
+                .ok_or_else(|| StorageError::Validation("missing project title".into()))?,
+            summary_ct.flatten(),
+        ),
     )?;
     Ok(0)
 }
@@ -287,8 +296,9 @@ fn apply_merged_project(
     local: &ProjectRow,
     incoming: &ProjectRow,
     local_commit_id: &str,
-    incoming_commit_id: &str,
+    (title_ct, summary_ct): (&[u8], Option<&[u8]>),
 ) -> StorageResult<()> {
+    let incoming_commit_id = &incoming.head_commit_id;
     let mut parents = vec![local_commit_id.to_string()];
     if incoming_commit_id != local_commit_id {
         parents.push(incoming_commit_id.to_string());
@@ -330,14 +340,8 @@ fn apply_merged_project(
          WHERE project_id = ?1",
         params![
             incoming.project_id,
-            object_merge_apply::merge_value(&base.title_ct, &local.title_ct, &incoming.title_ct)
-                .unwrap_or_else(|| local.title_ct.clone()),
-            object_merge_apply::merge_value(
-                &base.summary_ct,
-                &local.summary_ct,
-                &incoming.summary_ct
-            )
-            .unwrap_or_else(|| local.summary_ct.clone()),
+            title_ct,
+            summary_ct,
             object_merge_apply::merge_value(&base.group_id, &local.group_id, &incoming.group_id)
                 .unwrap_or_else(|| local.group_id.clone()),
             object_merge_apply::merge_value(&base.icon_ref, &local.icon_ref, &incoming.icon_ref)

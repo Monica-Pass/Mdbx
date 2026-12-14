@@ -92,7 +92,7 @@ impl TigaService {
             device,
             now_unix_secs: now,
         };
-        let result = conn.with_immediate_transaction(|| {
+        conn.with_immediate_transaction(|| {
             let resolved = Self::resolve_policy_for_entry(conn, object_id)?;
             let mut evaluated = Self::evaluate_operation_with_evidence(
                 conn,
@@ -151,8 +151,7 @@ impl TigaService {
                 last_checked: AtomicI64::new(now),
                 revoked: AtomicBool::new(false),
             }))
-        })?;
-        result
+        })?
     }
 
     /// Recheck a running request without decrypting payloads or touching session timestamps.
@@ -211,7 +210,7 @@ impl TigaService {
         action: impl FnOnce() -> StorageResult<T>,
     ) -> StorageResult<(T, AuthorizationDecision)> {
         // Authorize and read in the same database transaction, including cross-connection writes.
-        let result = conn.with_immediate_transaction(|| {
+        conn.with_immediate_transaction(|| {
             let decision = Self::evaluate_credential_use(conn, lease, audience, device, now)?;
             let evidence = AuthorizationEvidence {
                 policy_version: lease.policy.policy.policy_version,
@@ -240,8 +239,7 @@ impl TigaService {
                 return Ok(Err(StorageError::Authorization(decision)));
             }
             Ok(Ok((action()?, decision)))
-        })?;
-        result
+        })?
     }
 }
 

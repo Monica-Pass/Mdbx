@@ -4058,12 +4058,21 @@ mod tests {
 
     #[test]
     fn divergent_entry_different_payload_fields_auto_merge() {
+        check_disjoint_entry_edits(false);
+    }
+
+    #[test]
+    fn encrypted_disjoint_entry_edits_merge_with_randomized_titles() {
+        check_disjoint_entry_edits(true);
+    }
+
+    fn check_disjoint_entry_edits(encrypted: bool) {
         let source_path = temp_vault_path("field-merge-source");
         let target_path = temp_vault_path("field-merge-target");
         let entry_id;
 
         {
-            let source = VaultConnection::create(&source_path).unwrap();
+            let mut source = VaultConnection::create(&source_path).unwrap();
             initialize_vault(
                 &source,
                 &VaultInitParams {
@@ -4073,6 +4082,9 @@ mod tests {
                 },
             )
             .unwrap();
+            if encrypted {
+                UnlockService::setup_password(&mut source, "field merge test").unwrap();
+            }
             let source_ctx = CommitContext::new("device-a".to_string());
             let project = ProjectRepo::create(&source, &source_ctx, "P", None, None).unwrap();
             let entry = EntryRepo::create(
@@ -4093,8 +4105,12 @@ mod tests {
         }
         std::fs::copy(&source_path, &target_path).unwrap();
 
-        let source = VaultConnection::open(&source_path).unwrap();
-        let target = VaultConnection::open(&target_path).unwrap();
+        let mut source = VaultConnection::open(&source_path).unwrap();
+        let mut target = VaultConnection::open(&target_path).unwrap();
+        if encrypted {
+            UnlockService::unlock_with_password(&mut source, "field merge test").unwrap();
+            UnlockService::unlock_with_password(&mut target, "field merge test").unwrap();
+        }
         let source_ctx = CommitContext::new("device-a".to_string());
         let target_ctx = CommitContext::new("device-b".to_string());
 
@@ -4127,7 +4143,9 @@ mod tests {
 
         assert_eq!(result.conflict_count, 0);
         assert!(ConflictRepo::list_unresolved(&target).unwrap().is_empty());
-        let merged = entry_payload_json(&target, &entry_id);
+        let entry = EntryRepo::get_by_id(&target, &entry_id).unwrap().unwrap();
+        assert_eq!(entry.title_ct.as_deref(), Some(b"Login".as_slice()));
+        let merged: serde_json::Value = serde_json::from_slice(&entry.payload_ct).unwrap();
         assert_eq!(merged["username"], "alice-local");
         assert_eq!(merged["password"], "old");
         assert_eq!(merged["url"], "https://remote.example");
@@ -4161,12 +4179,21 @@ mod tests {
 
     #[test]
     fn divergent_entry_same_payload_field_creates_conflict() {
+        check_same_field_conflict(false);
+    }
+
+    #[test]
+    fn encrypted_same_field_edits_preserve_local_value_and_record_conflict() {
+        check_same_field_conflict(true);
+    }
+
+    fn check_same_field_conflict(encrypted: bool) {
         let source_path = temp_vault_path("field-conflict-source");
         let target_path = temp_vault_path("field-conflict-target");
         let entry_id;
 
         {
-            let source = VaultConnection::create(&source_path).unwrap();
+            let mut source = VaultConnection::create(&source_path).unwrap();
             initialize_vault(
                 &source,
                 &VaultInitParams {
@@ -4176,6 +4203,9 @@ mod tests {
                 },
             )
             .unwrap();
+            if encrypted {
+                UnlockService::setup_password(&mut source, "conflict test").unwrap();
+            }
             let source_ctx = CommitContext::new("device-a".to_string());
             let project = ProjectRepo::create(&source, &source_ctx, "P", None, None).unwrap();
             let entry = EntryRepo::create(
@@ -4196,9 +4226,13 @@ mod tests {
         }
         std::fs::copy(&source_path, &target_path).unwrap();
 
-        let source = VaultConnection::open(&source_path).unwrap();
-        let target = VaultConnection::open(&target_path).unwrap();
+        let mut source = VaultConnection::open(&source_path).unwrap();
+        let mut target = VaultConnection::open(&target_path).unwrap();
         let source_ctx = CommitContext::new("device-a".to_string());
+        if encrypted {
+            UnlockService::unlock_with_password(&mut source, "conflict test").unwrap();
+            UnlockService::unlock_with_password(&mut target, "conflict test").unwrap();
+        }
         let target_ctx = CommitContext::new("device-b".to_string());
 
         let incoming = update_entry_payload(
