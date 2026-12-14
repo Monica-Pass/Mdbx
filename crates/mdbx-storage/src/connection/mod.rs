@@ -503,6 +503,11 @@ impl VaultConnection {
     }
 
     fn invalidate_local_acceleration(&mut self) {
+        // Discard plaintext title tokens along with the other session caches.
+        #[cfg(feature = "derived-search-index")]
+        let _ = self
+            .conn
+            .execute_batch("DROP TABLE IF EXISTS temp.project_titles_fts;");
         self.authenticated_device = None;
         self.glitter_auth_deadline = None;
         self.metadata_cache

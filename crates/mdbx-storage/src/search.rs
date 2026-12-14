@@ -68,6 +68,7 @@ impl SearchService {
         project_id: &str,
         title: &str,
     ) -> StorageResult<()> {
+        Self::ensure_searchable(conn)?;
         Self::ensure_temp_fts(conn)?;
 
         // 先删除旧索引（如果存在）
@@ -91,6 +92,7 @@ impl SearchService {
 
     /// 移除项目的 FTS 索引（项目删除时调用）。
     pub fn remove_project_index(conn: &VaultConnection, project_id: &str) -> StorageResult<()> {
+        Self::ensure_searchable(conn)?;
         Self::ensure_temp_fts(conn)?;
 
         conn.inner()
@@ -115,31 +117,36 @@ impl SearchService {
     pub fn rebuild_fts_index(conn: &VaultConnection) -> StorageResult<u32> {
         Self::ensure_searchable(conn)?;
         Self::ensure_temp_fts(conn)?;
-
-        // 清空 FTS 索引
-        conn.inner()
-            .execute("DELETE FROM project_titles_fts", [])
-            .map_err(StorageError::Database)?;
-
-        // 重新索引所有未删除的项目
-        let mut stmt = conn
-            .inner()
-            .prepare("SELECT project_id, title_ct FROM projects WHERE deleted = 0")
-            .map_err(StorageError::Database)?;
-
-        let rows: Vec<(String, Vec<u8>)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(StorageError::Database)?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(StorageError::Database)?;
-
-        let mut count: u32 = 0;
-        for (project_id, title_ct) in &rows {
-            let title = Self::decrypt_title(conn, project_id, title_ct)?;
-            Self::index_project_title(conn, project_id, &title)?;
-            count += 1;
+        // A failed decryption must restore the old index even inside a caller's
+        // transaction. Rebuilding temp data should not start a vault write.
+        let db = conn.inner();
+        db.execute_batch("SAVEPOINT mdbx_rebuild_fts")?;
+        let result = Self::replace_titles(conn).and_then(|count| {
+            db.execute_batch("RELEASE mdbx_rebuild_fts")?;
+            Ok(count)
+        });
+        if result.is_err() && !db.is_autocommit() {
+            db.execute_batch("ROLLBACK TO mdbx_rebuild_fts; RELEASE mdbx_rebuild_fts")?;
         }
+        result
+    }
 
+    fn replace_titles(conn: &VaultConnection) -> StorageResult<u32> {
+        let db = conn.inner();
+        db.execute("DELETE FROM temp.project_titles_fts", [])?;
+        let mut projects =
+            db.prepare("SELECT project_id, title_ct FROM projects WHERE deleted = 0")?;
+        let mut insert =
+            db.prepare("INSERT INTO temp.project_titles_fts (project_id, title) VALUES (?1, ?2)")?;
+        let mut rows = projects.query([])?;
+        let mut count = 0u32;
+        while let Some(row) = rows.next()? {
+            let project_id: String = row.get(0)?;
+            let title_ct = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+            let title = Zeroizing::new(Self::decrypt_title(conn, &project_id, title_ct)?);
+            insert.execute(params![project_id, title.as_str()])?;
+            count = count.saturating_add(1);
+        }
         Ok(count)
     }
 
@@ -815,8 +822,41 @@ mod tests {
             .relevance_score
             .is_some());
         conn.clear_session();
+        let exists: bool = conn
+            .inner()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE name = 'project_titles_fts')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!exists);
         assert!(SearchService::search_by_title(&conn, "GitHub").is_err());
         assert!(SearchService::search(&conn, Some("中文"), None, None, None, None).is_err());
+        assert!(SearchService::index_project_title(&conn, &project.project_id, "GitHub").is_err());
+        assert!(SearchService::remove_project_index(&conn, &project.project_id).is_err());
+        assert!(SearchService::rebuild_fts_index(&conn).is_err());
+    }
+
+    #[test]
+    fn failed_rebuild_preserves_index_inside_caller_transaction() {
+        let (mut conn, ctx) = setup();
+        crate::unlock::UnlockService::setup_password(&mut conn, "index test").unwrap();
+        let project = ProjectRepo::create(&conn, &ctx, "Original", None, None).unwrap();
+        SearchService::rebuild_fts_index(&conn).unwrap();
+        conn.inner()
+            .execute_batch("BEGIN; UPDATE projects SET title_ct = X'FF';")
+            .unwrap();
+        assert!(SearchService::rebuild_fts_index(&conn).is_err());
+        assert!(!conn.inner().is_autocommit());
+        let indexed: String = conn.inner().query_row(
+            "SELECT project_id FROM temp.project_titles_fts WHERE project_titles_fts MATCH 'Original'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(indexed, project.project_id);
+        conn.inner().execute_batch("ROLLBACK;").unwrap();
+        assert_eq!(SearchService::rebuild_fts_index(&conn).unwrap(), 1);
     }
 
     #[test]

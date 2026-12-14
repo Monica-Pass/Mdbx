@@ -67,7 +67,7 @@ impl SnapshotSummaryRepo {
                         length(CAST(snapshot_hash AS BLOB)),
                         CASE WHEN length(CAST(snapshot_hash AS BLOB)) <= ?2
                              THEN snapshot_hash END,
-                        length(CAST(snapshot_ct AS BLOB)),
+                        octet_length(snapshot_ct),
                         length(CAST(created_at AS BLOB)),
                         CASE WHEN length(CAST(created_at AS BLOB)) <= ?2
                              THEN created_at END,
@@ -106,7 +106,7 @@ impl SnapshotSummaryRepo {
                     length(CAST(snapshot_hash AS BLOB)),
                     CASE WHEN length(CAST(snapshot_hash AS BLOB)) <= ?1
                          THEN snapshot_hash END,
-                    length(CAST(snapshot_ct AS BLOB)),
+                    octet_length(snapshot_ct),
                     length(CAST(created_at AS BLOB)),
                     CASE WHEN length(CAST(created_at AS BLOB)) <= ?1
                          THEN created_at END,
@@ -342,6 +342,22 @@ mod tests {
         assert_eq!(page.items[0].snapshot_id, snapshot.snapshot_id);
         assert_eq!(page.items[0].snapshot_ciphertext_bytes, 1024 * 1024);
         assert!(!SnapshotRepo::verify_integrity(&conn, &snapshot.snapshot_id).unwrap());
+    }
+
+    #[test]
+    fn snapshot_summary_counts_bytes_even_for_legacy_text_storage() {
+        let (conn, ctx) = setup();
+        let snapshot = SnapshotRepo::create_snapshot(&conn, &ctx).unwrap();
+        let payload = "é\0é";
+        conn.inner()
+            .execute("UPDATE snapshots SET snapshot_ct = ?1", [payload])
+            .unwrap();
+        let summary = SnapshotSummaryRepo::get(&conn, &snapshot.snapshot_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.snapshot_ciphertext_bytes, payload.len() as u64);
+        let page = SnapshotSummaryRepo::list(&conn, 1, None).unwrap();
+        assert_eq!(page.items, [summary]);
     }
 
     #[test]
