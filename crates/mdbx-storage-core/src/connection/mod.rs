@@ -25,21 +25,21 @@ mod summary_page_cache;
 ///
 /// 解锁后可附加 Keyring 以启用字段级加密。
 pub struct VaultConnection {
-    pub conn: Connection,
+    pub(crate) conn: Connection,
     #[cfg(feature = "filesystem-blob-store")]
     path: Option<PathBuf>,
-    pub keyring: Option<Keyring>,
-    pub active_key_epoch_id: Option<String>,
-    pub epoch_keyrings: HashMap<String, Keyring>,
-    pub active_session: Option<VaultSession>,
-    pub credential_use_epoch: uuid::Uuid,
-    pub metadata_cache: Mutex<crate::metadata_cache::MetadataCache>,
+    pub(crate) keyring: Option<Keyring>,
+    pub(crate) active_key_epoch_id: Option<String>,
+    pub(crate) epoch_keyrings: HashMap<String, Keyring>,
+    pub(crate) active_session: Option<VaultSession>,
+    pub(crate) credential_use_epoch: uuid::Uuid,
+    pub(crate) metadata_cache: Mutex<crate::metadata_cache::MetadataCache>,
     summary_pages: Mutex<summary_page_cache::SummaryPageCache>,
     authenticated_device: Option<(String, DeviceContext, Instant)>,
     glitter_auth_deadline: Option<Instant>,
     glitter_runtime: bool,
-    pub extension_capabilities: BTreeSet<ExtensionCapabilityId>,
-    pub extension_registry: ExtensionRegistry,
+    pub(crate) extension_capabilities: BTreeSet<ExtensionCapabilityId>,
+    pub(crate) extension_registry: ExtensionRegistry,
 }
 
 /// Payload-free counts used by diagnostics clients.
@@ -774,11 +774,13 @@ impl VaultConnection {
         self.keyring.is_some()
     }
 
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn enable_glitter_runtime_for_test(&mut self) {
         self.glitter_runtime = true;
     }
 
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn summary_page_cache_stats(&self) -> crate::metadata_cache::MetadataCacheStats {
         self.summary_pages
@@ -787,6 +789,7 @@ impl VaultConnection {
             .stats()
     }
 
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn set_glitter_auth_deadline_for_test(&mut self, deadline: Option<Instant>) {
         self.glitter_auth_deadline = deadline;

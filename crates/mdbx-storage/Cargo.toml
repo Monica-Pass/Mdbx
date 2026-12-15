@@ -46,6 +46,7 @@ serde = { workspace = true }
 
 [dev-dependencies]
 chrono = { workspace = true }
+mdbx-storage-core = { path = "../mdbx-storage-core", features = ["test-support"] }
 rusqlite = { version = "0.31", features = ["backup", "bundled"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

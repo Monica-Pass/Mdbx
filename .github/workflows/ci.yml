@@ -149,8 +149,8 @@ jobs:
           shared-key: cargo-registry-${{ env.RUST_VERSION }}
           cache-targets: false
 
-      - name: cargo test -p mdbx-storage (core profile)
-        run: cargo test -p mdbx-storage --no-default-features --features core
+      - name: cargo test -p 'mdbx-storage*' (core profile)
+        run: cargo test -p 'mdbx-storage*' --no-default-features --features mdbx-storage/core --no-fail-fast
 
   feature-cuts:
     name: default + trimmed feature builds

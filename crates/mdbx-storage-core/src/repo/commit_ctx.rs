@@ -1106,11 +1106,13 @@ impl CommitContext {
             .map_err(|error| StorageError::SchemaCreation(error.to_string()))
     }
 
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn operation_request_hash_for_test(operation: &CommitOperation) -> StorageResult<Vec<u8>> {
         Self::operation_request_hash(operation)
     }
 
+    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn operation_integrity_for_test(
         conn: &VaultConnection,

@@ -6,9 +6,47 @@ pub const AUTHENTICATED_STATE_ROOT_PROFILE_V1: &str = "mdbx-authenticated-state-
 pub const AUTHENTICATED_STATE_ROOT_HASH_BYTES: usize = 32;
 pub const MAX_AUTHENTICATED_STATE_ROOT_PROFILE_BYTES: usize = 128;
 
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
-#[error("{0}")]
-pub struct AuthenticatedStateRootError(pub String);
+#[derive(Debug, Error)]
+pub enum SyncError {
+    #[error("protocol error: {0}")]
+    Protocol(String),
+
+    #[error("serialization error: {0}")]
+    Serialization(String),
+
+    #[error("invalid message: {0}")]
+    InvalidMessage(String),
+
+    #[error("connection error: {0}")]
+    Connection(String),
+
+    #[error("version mismatch: local {local}, remote {remote}")]
+    VersionMismatch { local: u32, remote: u32 },
+
+    #[error("sync conflict: {0}")]
+    Conflict(String),
+
+    #[error("I/O error: {0}")]
+    IoError(#[from] std::io::Error),
+
+    #[error("bundle format: {0}")]
+    BundleFormat(String),
+
+    #[error("bundle integrity: {0}")]
+    BundleIntegrity(String),
+
+    #[error("resource limit exceeded for {resource}: {actual} bytes > {limit} bytes")]
+    ResourceLimit {
+        resource: String,
+        actual: u64,
+        limit: u64,
+    },
+
+    #[error("unsupported feature: {0}")]
+    UnsupportedFeature(String),
+}
+
+pub type SyncResult<T> = Result<T, SyncError>;
 
 /// Bounded root metadata whose authentication tag is verified by the storage
 /// adapter with the vault integrity subkey.
@@ -33,7 +71,7 @@ impl AuthenticatedStateRootCheckpoint {
         latest_commit_sequence: u64,
         latest_delta_sequence: u64,
         authentication_tag: Vec<u8>,
-    ) -> Result<Self, AuthenticatedStateRootError> {
+    ) -> SyncResult<Self> {
         let checkpoint = Self {
             profile,
             generation,
@@ -47,26 +85,26 @@ impl AuthenticatedStateRootCheckpoint {
         Ok(checkpoint)
     }
 
-    pub fn validate(&self) -> Result<(), AuthenticatedStateRootError> {
+    pub fn validate(&self) -> SyncResult<()> {
         if self.profile != AUTHENTICATED_STATE_ROOT_PROFILE_V1
             || self.profile.len() > MAX_AUTHENTICATED_STATE_ROOT_PROFILE_BYTES
         {
-            return Err(AuthenticatedStateRootError(
+            return Err(SyncError::InvalidMessage(
                 "unsupported authenticated state-root profile".to_string(),
             ));
         }
         if self.generation == 0 {
-            return Err(AuthenticatedStateRootError(
+            return Err(SyncError::InvalidMessage(
                 "authenticated state-root generation must be positive".to_string(),
             ));
         }
         if self.root_hash.len() != AUTHENTICATED_STATE_ROOT_HASH_BYTES {
-            return Err(AuthenticatedStateRootError(format!(
+            return Err(SyncError::InvalidMessage(format!(
                 "authenticated state-root hash must be {AUTHENTICATED_STATE_ROOT_HASH_BYTES} bytes"
             )));
         }
         if self.authentication_tag.len() != AUTHENTICATED_STATE_ROOT_HASH_BYTES {
-            return Err(AuthenticatedStateRootError(format!(
+            return Err(SyncError::InvalidMessage(format!(
                 "authenticated state-root tag must be {AUTHENTICATED_STATE_ROOT_HASH_BYTES} bytes"
             )));
         }

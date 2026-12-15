@@ -115,7 +115,7 @@ impl MdbxAuthenticatedStateRootCheckpoint {
             self.latest_delta_sequence,
             self.authentication_tag,
         )
-        .map_err(|error| MdbxFfiError::from(mdbx_sync::SyncError::from(error)))
+        .map_err(Into::into)
     }
 }
 
