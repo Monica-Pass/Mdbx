@@ -19,6 +19,7 @@ EXPECTED_ABIS = {
     "x86_64": ("elf", "x86_64"),
 }
 EXPECTED_LIBRARY_NAME = "libmdbx_ffi.so"
+EXPECTED_ARTIFACT_POSTPROCESS = "llvm-strip --strip-all --keep-section=.note.gnu.build-id"
 EXPECTED_NEEDED = {"libc.so", "libdl.so", "libm.so"}
 EXPECTED_MIN_LOAD_ALIGNMENT = {
     "arm64-v8a": 16 * 1024,
@@ -259,8 +260,10 @@ def verify(root: Path, abi_baseline_path: Path, requested_readelf: Path | None) 
         raise ValueError("unexpected artifact report profile")
     if artifacts.get("build_profile") != "mdbx3-release":
         raise ValueError("artifact report was not produced by mdbx3-release")
-    if artifacts.get("artifact_postprocess") != "llvm-strip --strip-all":
-        raise ValueError("artifacts must be postprocessed with llvm-strip --strip-all")
+    if artifacts.get("artifact_postprocess") != EXPECTED_ARTIFACT_POSTPROCESS:
+        raise ValueError(
+            f"artifacts must be postprocessed with {EXPECTED_ARTIFACT_POSTPROCESS}"
+        )
     artifact_entries = {entry.get("label"): entry for entry in artifacts.get("artifacts", [])}
     if set(artifact_entries) != set(EXPECTED_ABIS):
         raise ValueError("artifact report must contain exactly the three supported ABIs")
