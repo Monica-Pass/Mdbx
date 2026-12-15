@@ -72,13 +72,29 @@ jobs:
             | tar -xz --strip-components=1 -C "$HOME/.cargo/bin"
           cargo ndk --version
 
+      - name: Resolve Android NDK path
+        run: echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Cache Android NDK ${{ env.NDK_VERSION }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: android-ndk-${{ runner.os }}-${{ env.NDK_VERSION }}
+
       - name: Ensure Android NDK ${{ env.NDK_VERSION }}
         run: |
-          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
-          if [ ! -d "$NDK_DIR" ]; then
-            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" <<< "y" > /dev/null
+          if [ ! -f "${ANDROID_NDK_HOME}/source.properties" ]; then
+            rm -rf "${ANDROID_NDK_HOME}"
+            for attempt in 1 2 3; do
+              if "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" <<< "y" > /dev/null; then
+                break
+              fi
+              echo "sdkmanager attempt ${attempt} failed; retrying..."
+              rm -rf "${ANDROID_NDK_HOME}"
+              sleep 5
+            done
           fi
-          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          test -f "${ANDROID_NDK_HOME}/source.properties"
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -128,13 +144,29 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
 
+      - name: Resolve Android NDK path
+        run: echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Cache Android NDK ${{ env.NDK_VERSION }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: android-ndk-${{ runner.os }}-${{ env.NDK_VERSION }}
+
       - name: Ensure Android NDK ${{ env.NDK_VERSION }}
         run: |
-          NDK_DIR="${ANDROID_HOME}/ndk/${NDK_VERSION}"
-          if [ ! -d "$NDK_DIR" ]; then
-            "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" <<< "y" > /dev/null
+          if [ ! -f "${ANDROID_NDK_HOME}/source.properties" ]; then
+            rm -rf "${ANDROID_NDK_HOME}"
+            for attempt in 1 2 3; do
+              if "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" <<< "y" > /dev/null; then
+                break
+              fi
+              echo "sdkmanager attempt ${attempt} failed; retrying..."
+              rm -rf "${ANDROID_NDK_HOME}"
+              sleep 5
+            done
           fi
-          echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+          test -f "${ANDROID_NDK_HOME}/source.properties"
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
