@@ -9,6 +9,13 @@ use mdbx_storage::repo::history_action::EntryRestore;
 use mdbx_storage::repo::CommitHistoryRepo;
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct MdbxHistoryUsage {
+    pub versions: u64,
+    pub snapshot_bytes: u64,
+    pub objects: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct MdbxObjectRevision {
     pub commit_id: String,
     pub created_at: String,
@@ -97,6 +104,19 @@ pub fn default_commit_action_limits() -> MdbxCommitActionLimits {
 
 #[uniffi::export]
 impl MdbxVault {
+    pub fn history_usage(
+        &self,
+        entry_id: Option<String>,
+    ) -> Result<MdbxHistoryUsage, MdbxFfiError> {
+        let conn = self.conn.lock().map_err(MdbxFfiError::from)?;
+        let usage = CommitHistoryRepo::history_usage(&conn, entry_id.as_deref())?;
+        Ok(MdbxHistoryUsage {
+            versions: usage.versions,
+            snapshot_bytes: usage.snapshot_bytes,
+            objects: usage.objects,
+        })
+    }
+
     pub fn list_object_history(
         &self,
         object_type: String,

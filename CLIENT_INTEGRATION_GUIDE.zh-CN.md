@@ -30,10 +30,10 @@
 
 ## 从活动记录定位到条目恢复
 
-1. 默认页 `list_history_activity(50, None)` 折叠普通单条保存。`list_history_groups` 展开每日记录并保留显式分组。两者按原始提交分页，每页 1–100。进度按游标推进。保留所有 `commit_ids`，按提交 ID 去重。显式组或 UTC 日期还要匹配设备、分支和操作类型。分支身份无法确认时分开展示。`object_count` 仅页内去重。
+1. 默认页 `list_history_activity(50, None)` 折叠普通单条保存。`list_history_groups` 展开连续编辑并保留显式分组。两者按原始提交分页，每页 1–100。进度按游标推进。保留所有 `commit_ids`，按提交 ID 去重。仅相邻、间隔至多 15 分钟、同一 UTC 日、设备、分支与操作类型一致、动作相同或对象相同的编辑可折叠；跨页显式组按组 ID、设备、分支和操作类型匹配。分支身份无法确认时分开展示。`object_count` 仅页内去重。
 2. `describe_commit(commit_id, device)` 给出每个对象的动作、版本材料是否存在和变更字段名。未知内容用 `other` 或 `payload` 概括。旧 `list_commit_diff` 可能携带正文预览，按敏感内容处理。全库列表使用分页 API，单沿分支 HEAD 的父链可能遗漏其他对象的版本。
 3. `list_object_history("entry", entry_id, 50, None)` 列出保留的对象版本元数据，游标绑定库、对象类型和 ID。`compare_entry_revisions(entry_id, from_commit, to_commit, device)` 返回字段名。源版本缺失时停止恢复。
-4. 用户确认后调用 `restore_entry_content(entry_id, source_commit, expected_head, operation_id, field, device)`。`expected_head` 取用户确认时所见的当前条目 `head_commit_id`。并发变化时重新比较。`field = None` 恢复标题和载荷，沿用当前位置和策略。指定字段只支持 `title` 或[核心识别的键](crates/mdbx-storage/src/repo/history_action.rs)。先核对 Adapter 的别名和编码。恢复形成新提交，随后验证引用与附件内容。
+4. 用户确认后调用 `restore_entry_content(entry_id, source_commit, expected_head, operation_id, field, device)`。`expected_head` 取用户确认时所见的当前条目 `head_commit_id`。并发变化时重新比较。`field = None` 恢复标题和载荷，沿用当前位置和策略。指定字段只支持 `collection`（仅恢复原目录）、`title` 或[核心识别的键](crates/mdbx-storage/src/repo/history_action.rs)。先核对 Adapter 的别名和编码。恢复形成新提交，随后验证引用与附件内容。
 
 ### 可复现的第一轮验收
 

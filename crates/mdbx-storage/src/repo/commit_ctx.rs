@@ -437,11 +437,13 @@ impl CommitContext {
         let now = chrono::Utc::now().to_rfc3339();
         let local_seq = self.next_local_seq(conn)?;
         let commit_id = Uuid::new_v4().to_string();
-        let resolved_parents = if operation.parents.is_empty() {
-            vec![Self::current_branch_head(conn, branch_id)?]
-        } else {
-            operation.parents.clone()
-        };
+        // Object predecessors and merge inputs do not replace the branch frontier.
+        // Resolve it only after receipt lookup: it is not part of the retry identity.
+        let mut resolved_parents = operation.parents.clone();
+        let head = Self::current_branch_head(conn, branch_id)?;
+        if !resolved_parents.contains(&head) {
+            resolved_parents.push(head);
+        }
         Self::validate_parents(conn, &resolved_parents)?;
 
         let vector_clock =

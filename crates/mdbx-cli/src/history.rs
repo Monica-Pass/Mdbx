@@ -8,9 +8,14 @@ use serde_json::{json, Value};
 
 #[derive(Subcommand, Debug)]
 pub enum HistoryAction {
+    /// 统计全库或指定条目保留的对象版本与加密快照字节数
+    Usage {
+        #[arg(long)]
+        entry: Option<String>,
+    },
     /// 按操作组列出历史，保留每次实际提交的 ID
     List {
-        /// 展开按 UTC 日期折叠的单条保存记录
+        /// 展开连续编辑产生的单条保存记录
         #[arg(long)]
         expanded: bool,
         #[arg(long, default_value_t = 50)]
@@ -57,6 +62,9 @@ pub fn execute(conn: &VaultConnection, action: HistoryAction) -> StorageResult<V
         now_unix_secs: chrono::Utc::now().timestamp(),
     };
     Ok(match action {
+        HistoryAction::Usage { entry } => {
+            json!(CommitHistoryRepo::history_usage(conn, entry.as_deref())?)
+        }
         HistoryAction::List {
             limit,
             cursor,

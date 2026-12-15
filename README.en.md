@@ -181,7 +181,9 @@ For the current Monica for Android integration reference, see `docs/android/READ
 
 ## Browsing history and restoring entries
 
-`mdbx history list` groups ordinary saves by UTC day, device, branch and operation kind. `--expanded` expands daily groups. `--limit` counts 1–100 raw commits. Pass `next_cursor` back with `--cursor`, preserve each `commit_ids` list and merge matching groups across pages. `object_count` deduplicates within a page only.
+`mdbx history list` folds consecutive saves up to 15 minutes apart on the same UTC day, device, branch and operation kind. `--expanded` expands consecutive groups. `--limit` counts 1–100 raw commits. Pass `next_cursor` back with `--cursor`, preserve each `commit_ids` list and merge matching groups across pages. `object_count` deduplicates within a page only.
+
+`mdbx history usage` reports retained versions, objects and encrypted snapshot bytes. Restrict to one entry with `--entry <ID>`. This excludes external Blobs, indexes and WAL and is not a reclaimable space estimate.
 
 - `history show <commit>` reports affected objects, actions, revision availability and changed field names.
 - `history object <entry>` lists retained revisions. `history diff <entry> <from> <to>` compares field names without exposing values.

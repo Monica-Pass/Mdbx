@@ -53,7 +53,7 @@ impl CommitHistoryRepo {
         Self::group_page(conn, limit, cursor, false)
     }
 
-    /// Fold individual entry saves by UTC day, device, branch and operation kind.
+    /// Only neighboring saves within one editing interval share an implicit group.
     pub fn list_activity(
         conn: &VaultConnection,
         limit: usize,
@@ -72,6 +72,14 @@ impl CommitHistoryRepo {
         let page = Self::list(conn, limit, cursor)?;
         let mut positions = HashMap::new();
         let mut groups = Vec::new();
+        let mut last_save: Option<(
+            chrono::DateTime<chrono::FixedOffset>,
+            _,
+            _,
+            _,
+            (String, String),
+        )> = None;
+        let mut session = 0;
         for item in page.items {
             let group_id = item
                 .operation_id
@@ -80,6 +88,8 @@ impl CommitHistoryRepo {
                 .map(str::to_owned);
             let activity_date = if fold_daily
                 && group_id.is_none()
+                && item.branch_id.is_some()
+                && !item.legacy
                 && item.commit_kind == "change"
                 && item.changes.len() == 1
                 && item.changes[0].object_type == "entry"
@@ -93,9 +103,38 @@ impl CommitHistoryRepo {
             } else {
                 None
             };
+            let save_time = activity_date
+                .as_ref()
+                .and_then(|_| chrono::DateTime::parse_from_rfc3339(&item.created_at).ok());
+            let identity = save_time.map(|time| {
+                (
+                    time,
+                    item.device_id.clone(),
+                    item.branch_id.clone(),
+                    item.operation_kind.clone(),
+                    (
+                        item.changes[0].action.clone(),
+                        item.changes[0].object_id.clone(),
+                    ),
+                )
+            });
+            if let Some((time, device, branch, kind, action)) = &identity {
+                let continuous = last_save.as_ref().is_some_and(|(last, d, b, k, a)| {
+                    d == device
+                        && b == branch
+                        && k == kind
+                        && (a.0 == action.0 || a.1 == action.1)
+                        && (0..=900).contains(&last.signed_duration_since(*time).num_seconds())
+                });
+                if !continuous {
+                    session += 1;
+                }
+            }
+            last_save = identity;
             let single_id =
                 (group_id.is_none() && activity_date.is_none()).then(|| item.commit_id.clone());
             let key = (
+                activity_date.as_ref().map(|_| session),
                 group_id.clone(),
                 activity_date.clone(),
                 single_id,

@@ -20,6 +20,13 @@ pub struct ObjectHistoryPage {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct HistoryUsage {
+    pub versions: u64,
+    pub snapshot_bytes: u64,
+    pub objects: u64,
+}
+
 #[derive(Serialize, Deserialize)]
 struct RevisionCursor {
     vault: String,
@@ -31,6 +38,31 @@ struct RevisionCursor {
 }
 
 impl CommitHistoryRepo {
+    /// Encrypted object snapshots only; excludes indexes, WAL and external blobs.
+    pub fn history_usage(
+        conn: &VaultConnection,
+        entry_id: Option<&str>,
+    ) -> StorageResult<HistoryUsage> {
+        require_session(conn)?;
+        let query = if entry_id.is_some() {
+            "SELECT count(*), coalesce(sum(octet_length(snapshot_ct)),0), min(count(*),1)
+             FROM object_versions WHERE object_type='entry' AND object_id=?1"
+        } else {
+            "SELECT coalesce(sum(n),0),coalesce(sum(bytes),0),count(*) FROM
+                (SELECT count(*) n,sum(octet_length(snapshot_ct)) bytes
+                 FROM object_versions GROUP BY object_type,object_id)"
+        };
+        Ok(conn
+            .inner()
+            .query_row(query, rusqlite::params_from_iter(entry_id), |row| {
+                Ok(HistoryUsage {
+                    versions: row.get(0)?,
+                    snapshot_bytes: row.get(1)?,
+                    objects: row.get(2)?,
+                })
+            })?)
+    }
+
     /// List retained snapshots. A batch's other objects and message are private to the batch.
     pub fn list_object(
         conn: &VaultConnection,

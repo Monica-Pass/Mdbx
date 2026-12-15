@@ -124,6 +124,17 @@ impl HistoryActionRepo {
                     .collect();
             }
             let action = match change.action.as_str() {
+                "change" | "update" if changed_fields.iter().any(|f| f == "deleted") => {
+                    if checked_revision(conn, &change.object_id, commit)?.deleted {
+                        "delete".into()
+                    } else {
+                        "restore".into()
+                    }
+                }
+                "change" | "update" if changed_fields.iter().any(|f| f == "collection") => {
+                    "move".into()
+                }
+                "change" if previous_commit.is_some() => "update".into(),
                 "create" | "update" | "move" | "delete" | "restore" | "revert" | "change" => {
                     change.action
                 }
@@ -155,7 +166,15 @@ impl HistoryActionRepo {
             operation_id,
             field,
         } = request;
-        if field.is_some_and(|name| name != "title" && !KNOWN_FIELDS.contains(&name)) {
+        if field == Some("monica_password_encoding") {
+            return Err(StorageError::Validation(
+                "restore the password, not its encoding".into(),
+            ));
+        }
+        let field = field.map(canonical_field);
+        if field.is_some_and(|name| {
+            !matches!(name, "title" | "collection") && !KNOWN_FIELDS.contains(&name)
+        }) {
             return Err(StorageError::Validation("unsupported restore field".into()));
         }
         let change = CommitChange {
@@ -215,6 +234,18 @@ impl HistoryActionRepo {
                             current.payload_ct = source.payload_ct;
                         }
                         Some("title") => current.title_ct = source.title_ct,
+                        Some("collection") => {
+                            let entry_type = current
+                                .entry_type
+                                .parse()
+                                .map_err(StorageError::Validation)?;
+                            super::CollectionProfileRepo::ensure_object_write_allowed(
+                                conn,
+                                &current.project_id,
+                                &entry_type,
+                            )?;
+                            current.project_id = source.project_id;
+                        }
                         Some(key) => restore_payload_field(conn, &mut current, &source, key)?,
                     }
                     let id = scoped
@@ -281,12 +312,23 @@ impl HistoryActionRepo {
             let declared_fields = change
                 .map(|change| change.fields.clone())
                 .unwrap_or_default();
-            let changed_fields = if version.object_type == "entry" && !created && previous.is_none()
-            {
-                vec!["previous_unavailable".into()]
-            } else {
-                merge_changed_fields(declared_fields, previous_state.as_ref(), &current_state)
-            };
+            let mut changed_fields =
+                if version.object_type == "entry" && !created && previous.is_none() {
+                    vec!["previous_unavailable".into()]
+                } else {
+                    merge_changed_fields(declared_fields, previous_state.as_ref(), &current_state)
+                };
+            if version.object_type == "entry" {
+                if let Some(previous) = &previous {
+                    let before = checked_revision(conn, &version.object_id, &previous.commit_id)?;
+                    let after = checked_revision(conn, &version.object_id, commit_id)?;
+                    for field in entry_fields(conn, &before, &after)? {
+                        if !changed_fields.contains(&field) {
+                            changed_fields.push(field);
+                        }
+                    }
+                }
+            }
             items.push(CommitDiffItem {
                 commit_id: version.commit_id.clone(),
                 object_type: version.object_type.clone(),
@@ -505,10 +547,21 @@ fn restore_payload_field(
         })
     };
     let mut payload = decode(current)?;
-    let value = decode(source)?
-        .remove(key)
-        .ok_or_else(|| StorageError::Validation("field is absent from source revision".into()))?;
-    payload.insert(key.into(), value);
+    let mut original = decode(source)?;
+    // Copy the exact representation. An empty password_plain overrides the legacy
+    // password, and its encoding flag is not meaningful without the original value.
+    let matches = |name: &str| canonical_field(name) == key;
+    if !original
+        .keys()
+        .any(|name| matches(name) && name != "monica_password_encoding")
+    {
+        return Err(StorageError::Validation(
+            "field is absent from source revision".into(),
+        ));
+    }
+    payload.retain(|name, _| !matches(name));
+    original.retain(|name, _| matches(name));
+    payload.extend(original);
     let bytes = serde_json::to_vec(&payload)
         .map_err(|_| StorageError::Validation("invalid restored payload".into()))?;
     current.payload_ct = crate::crypto_layer::encrypt_field(
@@ -534,6 +587,16 @@ fn checked_revision(conn: &VaultConnection, id: &str, commit: &str) -> StorageRe
     Ok(row)
 }
 
+fn canonical_field(name: &str) -> &str {
+    match name {
+        "password_plain" | "monica_password_encoding" => "password",
+        "custom_fields" => "customFields",
+        "is_favorite" => "favorite",
+        "authenticator_key" => "otp",
+        _ => name,
+    }
+}
+
 const KNOWN_FIELDS: &[&str] = &[
     "username",
     "password",
@@ -550,6 +613,8 @@ const KNOWN_FIELDS: &[&str] = &[
     "favorite",
     "lastAccessTime",
     "usageCount",
+    "ssh_key_data",
+    "passkey_bindings",
 ];
 
 fn entry_fields(
@@ -586,20 +651,22 @@ fn entry_fields(
     let right = EntryRepo::decrypt_payload_blob(conn, &after.entry_id, &after.payload_ct)?;
     if left != right {
         match (payload_fields(&left), payload_fields(&right)) {
-            (Ok(mut old), Ok(mut new)) => {
-                for &key in KNOWN_FIELDS {
-                    let a = old.remove(key);
-                    let b = new.remove(key);
-                    if a.as_ref().map(|v| v.get()) != b.as_ref().map(|v| v.get()) {
-                        fields.push(key.to_owned());
+            (Ok(old), Ok(new)) => {
+                let mut changed = std::collections::HashSet::new();
+                for key in old.keys().chain(new.keys()) {
+                    if old.get(key).map(|v| v.get()) != new.get(key).map(|v| v.get()) {
+                        let label = canonical_field(key);
+                        changed.insert(if KNOWN_FIELDS.contains(&label) {
+                            label
+                        } else {
+                            "other"
+                        });
                     }
                 }
-                if old.len() != new.len()
-                    || old
-                        .iter()
-                        .any(|(k, v)| new.get(k).map(|value| value.get()) != Some(v.get()))
-                {
-                    fields.push("other".into());
+                for &label in KNOWN_FIELDS.iter().chain(["other"].iter()) {
+                    if changed.contains(label) {
+                        fields.push(label.into());
+                    }
                 }
             }
             _ => fields.push("payload".into()),
@@ -900,6 +967,117 @@ mod tests {
     use crate::unlock::UnlockService;
     use mdbx_core::model::EntryType;
     use mdbx_core::tiga::{DeviceAssurance, DeviceContext};
+
+    #[test]
+    fn history_android_restore_and_interleaved_heads() {
+        let mut conn = VaultConnection::open_in_memory().unwrap();
+        initialize_vault(
+            &conn,
+            &VaultInitParams {
+                device_id: "device".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        UnlockService::setup_password(&mut conn, "synthetic history fixture").unwrap();
+        let ctx = CommitContext::new("device".into());
+        let project = ProjectRepo::create(&conn, &ctx, "History", None, None).unwrap();
+        let create = |value| {
+            EntryRepo::create(
+                &conn,
+                &ctx,
+                &project.project_id,
+                EntryType::Login,
+                None,
+                &value,
+            )
+            .unwrap()
+        };
+        let mut a = create(
+            serde_json::json!({"password_plain":"","password":"legacy","custom_fields":[],"is_favorite":false,"authenticator_key":"a"}),
+        );
+        let b = create(serde_json::json!({"notes":"other"}));
+        a.payload_ct=br#"{"password_plain":"new","password":"legacy","custom_fields":[1],"is_favorite":true,"authenticator_key":"b","ssh_key_data":{},"passkey_bindings":[],"future":9007199254740993}"#.to_vec();
+        let updated = EntryRepo::update(&conn, &ctx, &a).unwrap();
+        let parents =
+            super::super::CommitGraphRepo::parent_ids(&conn, &updated.head_commit_id).unwrap();
+        assert!(parents.contains(&b.head_commit_id));
+        assert_eq!(
+            previous_entry_commit(&conn, &a.entry_id, &updated.head_commit_id).unwrap(),
+            Some(a.head_commit_id.clone())
+        );
+        let device = DeviceContext {
+            device_id: Some("device".into()),
+            assurance: DeviceAssurance::Standard,
+            ..Default::default()
+        };
+        let auth = TigaAuthorizationContext {
+            session: conn.active_session(),
+            device: &device,
+            now_unix_secs: chrono::Utc::now().timestamp(),
+        };
+        let details =
+            HistoryActionRepo::describe_commit(&conn, &updated.head_commit_id, auth).unwrap();
+        for name in [
+            "password",
+            "customFields",
+            "favorite",
+            "otp",
+            "ssh_key_data",
+            "passkey_bindings",
+            "other",
+        ] {
+            assert!(
+                details[0].changed_fields.iter().any(|s| s == name),
+                "{name}"
+            );
+        }
+        HistoryActionRepo::restore_entry_content(
+            &conn,
+            &ctx,
+            EntryRestore {
+                entry_id: &a.entry_id,
+                source_commit: &a.head_commit_id,
+                expected_head: &updated.head_commit_id,
+                operation_id: "restore-android",
+                field: Some("password"),
+            },
+            auth,
+        )
+        .unwrap();
+        let result = EntryRepo::get_by_id(&conn, &a.entry_id).unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&result.payload_ct).unwrap();
+        assert_eq!(payload["password_plain"], "");
+        assert_eq!(payload["future"], 9007199254740993_u64);
+        assert_eq!(payload["is_favorite"], true);
+        let usage = CommitHistoryRepo::history_usage(&conn, Some(&a.entry_id)).unwrap();
+        assert_eq!((usage.objects, usage.versions), (1, 3));
+        assert!(
+            CommitHistoryRepo::history_usage(&conn, None)
+                .unwrap()
+                .snapshot_bytes
+                > usage.snapshot_bytes
+        );
+        let folder = ProjectRepo::create(&conn, &ctx, "Other", None, None).unwrap();
+        let moved =
+            EntryRepo::move_to_project(&conn, &ctx, &a.entry_id, &folder.project_id).unwrap();
+        HistoryActionRepo::restore_entry_content(
+            &conn,
+            &ctx,
+            EntryRestore {
+                entry_id: &a.entry_id,
+                source_commit: &a.head_commit_id,
+                expected_head: &moved.head_commit_id,
+                operation_id: "restore-folder",
+                field: Some("collection"),
+            },
+            auth,
+        )
+        .unwrap();
+        let restored = EntryRepo::get_by_id(&conn, &a.entry_id).unwrap().unwrap();
+        assert_eq!(restored.project_id, project.project_id);
+        assert_eq!(restored.payload_ct, result.payload_ct);
+    }
 
     #[test]
     fn history_missing_revision_is_not_creation_and_batch_revert_is_atomic() {

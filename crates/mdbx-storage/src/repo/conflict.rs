@@ -2866,6 +2866,14 @@ mod tests {
             ConflictResolution::Unresolved
         );
 
+        let frontier: String = conn
+            .inner()
+            .query_row(
+                "SELECT head_commit_id FROM branches WHERE branch_name = 'main'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         let mut merged = project;
         merged.title_ct = b"Merged".to_vec();
         merged.summary_ct = Some(b"Client-selected summary".to_vec());
@@ -2901,7 +2909,12 @@ mod tests {
         );
         assert!(stored.favorite);
         assert_ne!(raw_title, b"Merged");
-        assert_eq!(parent_count, 2);
+        let parents =
+            crate::repo::CommitGraphRepo::parent_ids(&conn, &stored.head_commit_id).unwrap();
+        assert_eq!(parent_count, 3);
+        for id in [current.head_commit_id, incoming_commit, frontier] {
+            assert!(parents.contains(&id));
+        }
     }
 
     #[test]

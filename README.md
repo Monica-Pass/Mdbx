@@ -177,7 +177,9 @@ Monica for Android 的当前接入样板见 `docs/android/README.zh-CN.md`。
 
 ## 浏览历史与恢复条目
 
-解锁后，`mdbx history list` 按 UTC 日期、设备、分支和操作类型折叠单条保存。`--expanded` 展开每日记录。两种视图都保留每次实际写入的 `commit_ids`。`--limit` 限制每页读取的原始提交数，范围为 1 到 100。用 `--cursor` 传入返回的 `next_cursor` 继续读取。跨页的同组记录需要客户端合并，`object_count` 只在当前页内去重。
+解锁后，`mdbx history list` 折叠同一 UTC 日内相邻不超过 15 分钟、同设备、同分支、同操作类型的连续保存。`--expanded` 展开连续编辑。两种视图都保留每次实际写入的 `commit_ids`。`--limit` 限制每页读取的原始提交数，范围为 1 到 100。用 `--cursor` 传入返回的 `next_cursor` 继续读取。跨页的同组记录需要客户端合并，`object_count` 只在当前页内去重。
+
+`mdbx history usage` 统计保留版本数、对象数与加密快照字节数。`--entry <ID>` 限定条目。该值不含外部 Blob、索引和 WAL，不能视为可释放空间。
 
 - `history show <commit>` 列出对象、操作、版本可用性和变更字段名。未知内容以 `other` 或 `payload` 表示。
 - `history object <entry>` 列出该条目保留的版本。`history diff <entry> <from> <to>` 比较两个版本，输出字段名并隐藏字段值。
