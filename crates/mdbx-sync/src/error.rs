@@ -40,4 +40,10 @@ pub enum SyncError {
     UnsupportedFeature(String),
 }
 
+impl From<mdbx_core::sync_types::AuthenticatedStateRootError> for SyncError {
+    fn from(error: mdbx_core::sync_types::AuthenticatedStateRootError) -> Self {
+        SyncError::InvalidMessage(error.0)
+    }
+}
+
 pub type SyncResult<T> = Result<T, SyncError>;

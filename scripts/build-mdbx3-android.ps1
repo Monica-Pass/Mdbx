@@ -206,7 +206,10 @@ if ($LASTEXITCODE -ne 0) {
 $manifestExitCode = 0
 Push-Location $RepoRoot
 try {
-    $manifestJson = & cargo run -p mdbx-ffi --example mdbx3_build_manifest --profile mdbx3-release --quiet
+    # `mdbx3_build_manifest` reports compile-time runtime and capability
+    # constants that are identical across Cargo profiles, so avoid triggering a
+    # redundant fourth host `mdbx3-release` LTO build here.
+    $manifestJson = & cargo run -p mdbx-ffi --example mdbx3_build_manifest --quiet
     $manifestExitCode = $LASTEXITCODE
 }
 finally {
