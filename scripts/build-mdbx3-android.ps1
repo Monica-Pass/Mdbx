@@ -142,14 +142,27 @@ $artifactReportScript = Join-Path $RepoRoot 'scripts\report-mdbx3-runtime.py'
 $releaseGateScript = Join-Path $RepoRoot 'scripts\verify-mdbx3-release.py'
 $abiSplitPackageScript = Join-Path $RepoRoot 'scripts\package-mdbx3-android-abi-splits.ps1'
 
+$defaultFullOutputRoot = Join-Path $RepoRoot 'target\mdbx3-android'
 if (-not $OutputRoot) {
-    $OutputRoot = Join-Path $RepoRoot 'target\mdbx3-android'
+    if ($isFullAbiSet) {
+        $OutputRoot = $defaultFullOutputRoot
+    } else {
+        $partialSlug = ($selectedAbis | Sort-Object) -join '-'
+        $OutputRoot = Join-Path $RepoRoot "target\mdbx3-android-partial\$partialSlug"
+    }
 }
 if (-not $AbiSplitOutputRoot) {
     $AbiSplitOutputRoot = Join-Path $RepoRoot 'target\mdbx3-android-abi-splits'
 }
 Assert-UnderRoot -Path $OutputRoot -Root $RepoRoot
 Assert-UnderRoot -Path $AbiSplitOutputRoot -Root $RepoRoot
+if (-not $isFullAbiSet -and
+    [IO.Path]::GetFullPath($OutputRoot).TrimEnd('\').Equals(
+        [IO.Path]::GetFullPath($defaultFullOutputRoot).TrimEnd('\'),
+        [StringComparison]::OrdinalIgnoreCase
+    )) {
+    throw "Partial ABI builds must not write into the full release output directory ($defaultFullOutputRoot); omit -OutputRoot or specify a separate directory"
+}
 
 $jniRoot = Join-Path $OutputRoot 'android-jniLibs'
 $reportRoot = Join-Path $OutputRoot 'reports'
@@ -159,6 +172,15 @@ $abiReportPath = Join-Path $reportRoot 'mdbx3-android-ffi-abi.json'
 $gateReportPath = Join-Path $reportRoot 'mdbx3-release-gate.json'
 foreach ($path in @($jniRoot, $reportRoot, $manifestPath, $reportPath, $abiReportPath, $gateReportPath)) {
     Assert-UnderRoot -Path $path -Root $RepoRoot
+}
+if (-not $isFullAbiSet) {
+    # Clear any prior staged libraries or reports in the partial output root so
+    # partial dev builds can never mix stale .so files or expired reports.
+    foreach ($dir in @($jniRoot, $reportRoot)) {
+        if (Test-Path -LiteralPath $dir) {
+            Remove-Item -LiteralPath $dir -Recurse -Force
+        }
+    }
 }
 New-Item -ItemType Directory -Force -Path $jniRoot, $reportRoot | Out-Null
 

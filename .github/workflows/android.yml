@@ -7,6 +7,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/**"
+      - "scripts/build-mdbx2-android-baseline.ps1"
       - "scripts/build-mdbx3-android.ps1"
       - "scripts/verify-mdbx3-ffi-abi.py"
       - "scripts/verify-mdbx3-release.py"
@@ -18,6 +19,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "crates/**"
+      - "scripts/build-mdbx2-android-baseline.ps1"
       - "scripts/build-mdbx3-android.ps1"
       - "scripts/verify-mdbx3-ffi-abi.py"
       - "scripts/verify-mdbx3-release.py"
@@ -39,6 +41,8 @@ env:
   NDK_VERSION: 28.2.13676358
   CARGO_NDK_VERSION: 4.1.2
   ANDROID_PLATFORM: 21
+  MDBX2_BASELINE_COMMIT: 1070dee739dbe564806654359b6c6caa68156de5
+  ARTIFACT_POSTPROCESS: "llvm-strip --strip-all --keep-section=.note.gnu.build-id"
 
 jobs:
   build-abi:
@@ -129,10 +133,174 @@ jobs:
           path: target/mdbx3-android/android-jniLibs/${{ matrix.abi }}/libmdbx_ffi.so
           retention-days: 14
 
-  verify-and-package:
-    name: android / verify ABI & ELF & package
+  baseline-report:
+    name: android / MDBX2 size baseline
     runs-on: ubuntu-latest
-    needs: build-abi
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache MDBX2 baseline report
+        id: baseline-cache
+        uses: actions/cache@v4
+        with:
+          path: target/mdbx2-android-baseline/reports/mdbx2-android-artifacts.json
+          key: mdbx2-android-baseline-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ env.NDK_VERSION }}-${{ env.CARGO_NDK_VERSION }}-api${{ env.ANDROID_PLATFORM }}-${{ env.MDBX2_BASELINE_COMMIT }}-keep-build-id
+
+      - name: Install Rust ${{ env.RUST_VERSION }} (Android targets)
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target aarch64-linux-android \
+            --target armv7-linux-androideabi \
+            --target x86_64-linux-android
+          rustup default "$RUST_VERSION"
+
+      - name: Install cargo-ndk ${{ env.CARGO_NDK_VERSION }}
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          curl -fsSL "https://github.com/bbqsrc/cargo-ndk/releases/download/v${CARGO_NDK_VERSION}/cargo-ndk-x86_64-unknown-linux-gnu-v${CARGO_NDK_VERSION}.tgz" \
+            | tar -xz --strip-components=1 -C "$HOME/.cargo/bin"
+          cargo ndk --version
+
+      - name: Resolve Android NDK path
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
+        run: echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Cache Android NDK ${{ env.NDK_VERSION }}
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.ANDROID_NDK_HOME }}
+          key: android-ndk-${{ runner.os }}-${{ env.NDK_VERSION }}
+
+      - name: Ensure Android NDK ${{ env.NDK_VERSION }}
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
+        run: |
+          if [ ! -f "${ANDROID_NDK_HOME}/source.properties" ]; then
+            rm -rf "${ANDROID_NDK_HOME}"
+            for attempt in 1 2 3; do
+              if "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" <<< "y" > /dev/null; then
+                break
+              fi
+              echo "sdkmanager attempt ${attempt} failed; retrying..."
+              rm -rf "${ANDROID_NDK_HOME}"
+              sleep 5
+            done
+          fi
+          test -f "${ANDROID_NDK_HOME}/source.properties"
+
+      - name: Setup sccache
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Build MDBX2 baseline artifact report (${{ env.MDBX2_BASELINE_COMMIT }})
+        if: steps.baseline-cache.outputs.cache-hit != 'true'
+        run: |
+          LLVM_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          BASELINE_SRC="${RUNNER_TEMP}/mdbx2-baseline-src"
+          BASELINE_TARGET="${RUNNER_TEMP}/mdbx2-baseline-target"
+          OUT_ROOT="${GITHUB_WORKSPACE}/target/mdbx2-android-baseline"
+          JNI_ROOT="${OUT_ROOT}/android-jniLibs"
+          REPORT_ROOT="${OUT_ROOT}/reports"
+          mkdir -p "${JNI_ROOT}" "${REPORT_ROOT}"
+
+          git fetch --no-tags --depth 1 origin "${MDBX2_BASELINE_COMMIT}"
+          git worktree add --detach "${BASELINE_SRC}" "${MDBX2_BASELINE_COMMIT}"
+          trap 'git worktree remove --force "${BASELINE_SRC}" || true' EXIT
+
+          (
+            cd "${BASELINE_SRC}"
+            CARGO_TARGET_DIR="${BASELINE_TARGET}" cargo ndk \
+              -t arm64-v8a \
+              -t armeabi-v7a \
+              -t x86_64 \
+              -P "${ANDROID_PLATFORM}" \
+              -o "${JNI_ROOT}" \
+              rustc -p mdbx-ffi --lib --release --crate-type cdylib
+          )
+
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            "${LLVM_BIN}/llvm-strip" --strip-all --keep-section=.note.gnu.build-id \
+              "${JNI_ROOT}/${abi}/libmdbx_ffi.so"
+          done
+
+          python3 scripts/verify-mdbx3-ffi-abi.py verify-exports \
+            --baseline crates/mdbx-ffi/abi/mdbx2-uniffi-bindings-v1.json \
+            --nm "${LLVM_BIN}/llvm-nm" \
+            --library "arm64-v8a=${JNI_ROOT}/arm64-v8a/libmdbx_ffi.so" \
+            --library "armeabi-v7a=${JNI_ROOT}/armeabi-v7a/libmdbx_ffi.so" \
+            --library "x86_64=${JNI_ROOT}/x86_64/libmdbx_ffi.so" \
+            --output "${REPORT_ROOT}/mdbx2-android-ffi-abi.json"
+
+          python3 - <<'PY' > "${REPORT_ROOT}/mdbx2-build-baseline.json"
+          import json, os, subprocess
+          from pathlib import Path
+
+          abi = json.loads(Path("crates/mdbx-ffi/abi/mdbx2-uniffi-bindings-v1.json").read_text())
+          llvm = Path(os.environ["ANDROID_NDK_HOME"]) / "toolchains/llvm/prebuilt/linux-x86_64/bin"
+          def ver(cmd):
+              return subprocess.check_output(cmd, text=True).splitlines()[0].strip()
+          manifest = {
+              "profile": "mdbx2-size-baseline-input-v1",
+              "runtime": {
+                  "runtime_name": "MDBX2",
+                  "source_commit": os.environ["MDBX2_BASELINE_COMMIT"],
+                  "storage_format": "MDBX-2",
+                  "ffi_abi_profile": abi["profile"],
+                  "ffi_namespace": abi["component_name"],
+                  "android_shared_object_name": abi["source_library_name"],
+              },
+              "build": {
+                  "rustc": ver(["rustc", "--version"]),
+                  "cargo": ver(["cargo", "--version"]),
+                  "cargo_ndk": ver(["cargo", "ndk", "--version"]),
+                  "ndk": os.environ["NDK_VERSION"],
+                  "android_api": int(os.environ["ANDROID_PLATFORM"]),
+                  "artifact_postprocess": os.environ["ARTIFACT_POSTPROCESS"],
+                  "strip_tool": ver([str(llvm / "llvm-strip"), "--version"]),
+                  "symbol_inspector": ver([str(llvm / "llvm-nm"), "--version"]),
+                  "linker": ver([str(llvm / "ld.lld"), "--version"]),
+              },
+          }
+          print(json.dumps(manifest, indent=2))
+          PY
+
+          python3 scripts/report-mdbx3-runtime.py \
+            --artifact "arm64-v8a=${JNI_ROOT}/arm64-v8a/libmdbx_ffi.so" \
+            --artifact "armeabi-v7a=${JNI_ROOT}/armeabi-v7a/libmdbx_ffi.so" \
+            --artifact "x86_64=${JNI_ROOT}/x86_64/libmdbx_ffi.so" \
+            --manifest "${REPORT_ROOT}/mdbx2-build-baseline.json" \
+            --abi-report "${REPORT_ROOT}/mdbx2-android-ffi-abi.json" \
+            --output "${REPORT_ROOT}/mdbx2-android-artifacts.json" \
+            --source-commit "${MDBX2_BASELINE_COMMIT}" \
+            --source-tree-state clean \
+            --rustc-version "$(rustc --version)" \
+            --cargo-version "$(cargo --version)" \
+            --build-profile "release+llvm-strip" \
+            --target-platform "android-api-${ANDROID_PLATFORM}-ndk-${NDK_VERSION}" \
+            --artifact-postprocess "${ARTIFACT_POSTPROCESS}" \
+            --toolchain-detail "ndk=${NDK_VERSION}" \
+            --toolchain-detail "cargo_ndk=cargo-ndk ${CARGO_NDK_VERSION}" \
+            --toolchain-detail "linker=$("${LLVM_BIN}/ld.lld" --version | head -n 1)" \
+            --toolchain-detail "strip=$("${LLVM_BIN}/llvm-strip" --version | head -n 1)" \
+            --toolchain-detail "symbol_inspector=$("${LLVM_BIN}/llvm-nm" --version | head -n 1)" \
+            --input-file "cargo_lock=${BASELINE_SRC}/Cargo.lock"
+
+      - name: Upload MDBX2 baseline report
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdbx2-android-baseline-report
+          path: target/mdbx2-android-baseline/reports/mdbx2-android-artifacts.json
+          retention-days: 14
+
+  verify-and-package:
+    name: android / release gate & package
+    runs-on: ubuntu-latest
+    needs: [build-abi, baseline-report]
     env:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
@@ -183,6 +351,12 @@ jobs:
           path: target/mdbx3-android/android-jniLibs
           merge-multiple: false
 
+      - name: Download MDBX2 baseline report
+        uses: actions/download-artifact@v4
+        with:
+          name: mdbx2-android-baseline-report
+          path: target/mdbx2-android-baseline/reports
+
       - name: Normalize downloaded jniLibs layout
         run: |
           for abi in arm64-v8a armeabi-v7a x86_64; do
@@ -204,7 +378,7 @@ jobs:
             --library x86_64=target/mdbx3-android/android-jniLibs/x86_64/libmdbx_ffi.so \
             --output target/mdbx3-android/reports/mdbx3-android-ffi-abi.json
 
-      - name: Generate build manifest and artifact report
+      - name: Generate build manifest and artifact comparison report
         run: |
           LLVM_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           cargo run -p mdbx-ffi --example mdbx3_build_manifest --quiet \
@@ -215,6 +389,7 @@ jobs:
             --artifact x86_64=target/mdbx3-android/android-jniLibs/x86_64/libmdbx_ffi.so \
             --manifest target/mdbx3-android/reports/mdbx3-build-manifest.json \
             --abi-report target/mdbx3-android/reports/mdbx3-android-ffi-abi.json \
+            --baseline target/mdbx2-android-baseline/reports/mdbx2-android-artifacts.json \
             --output target/mdbx3-android/reports/mdbx3-android-artifacts.json \
             --source-commit "$(git rev-parse HEAD)" \
             --source-tree-state clean \
@@ -222,7 +397,7 @@ jobs:
             --cargo-version "$(cargo --version)" \
             --build-profile mdbx3-release \
             --target-platform "android-api-${ANDROID_PLATFORM}-ndk-${NDK_VERSION}" \
-            --artifact-postprocess "llvm-strip --strip-all --keep-section=.note.gnu.build-id" \
+            --artifact-postprocess "${ARTIFACT_POSTPROCESS}" \
             --toolchain-detail "ndk=${NDK_VERSION}" \
             --toolchain-detail "cargo_ndk=cargo-ndk ${CARGO_NDK_VERSION}" \
             --toolchain-detail "linker=$("${LLVM_BIN}/ld.lld" --version | head -n 1)" \
@@ -232,29 +407,14 @@ jobs:
             --input-file "cargo_lock=Cargo.lock"
           cat target/mdbx3-android/reports/mdbx3-android-artifacts.json
 
-      - name: Verify Android ELF contract (16KB alignment, NEEDED, build-id, SONAME)
+      - name: Run official MDBX3 release gate
         run: |
-          python3 - <<'PY'
-          import importlib.util
-          import os
-          from pathlib import Path
-
-          spec = importlib.util.spec_from_file_location("release_gate", "scripts/verify-mdbx3-release.py")
-          gate = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(gate)
-
-          readelf = Path(os.environ["ANDROID_NDK_HOME"]) / "toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          build_ids = []
-          for abi, (container, machine) in gate.EXPECTED_ABIS.items():
-              lib = Path(f"target/mdbx3-android/android-jniLibs/{abi}/libmdbx_ffi.so")
-              assert gate.binary_identity(lib) == (container, machine), f"bad identity for {abi}"
-              elf = gate.inspect_elf_contract(lib, readelf, gate.EXPECTED_MIN_LOAD_ALIGNMENT[abi])
-              assert set(elf["needed"]) == gate.EXPECTED_NEEDED, f"{abi} NEEDED mismatch: {elf['needed']}"
-              assert elf["soname"] is None, f"{abi} must not set SONAME"
-              build_ids.append(elf["build_id"])
-              print(f"{abi}: OK bytes={lib.stat().st_size:,} align={elf['minimum_load_alignment_bytes']} build_id={elf['build_id']}")
-          assert len(build_ids) == len(set(build_ids)), "duplicate build IDs across ABIs"
-          PY
+          LLVM_BIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          python3 scripts/verify-mdbx3-release.py \
+            --root target/mdbx3-android \
+            --abi-baseline crates/mdbx-ffi/abi/mdbx2-uniffi-bindings-v1.json \
+            --readelf "${LLVM_BIN}/llvm-readelf" \
+            --output target/mdbx3-android/reports/mdbx3-release-gate.json
 
       - name: Upload verified Android jniLibs and reports
         uses: actions/upload-artifact@v4

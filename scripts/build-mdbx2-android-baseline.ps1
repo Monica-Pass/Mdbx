@@ -185,7 +185,7 @@ foreach ($abi in @('arm64-v8a', 'armeabi-v7a', 'x86_64')) {
     if (-not (Test-Path -LiteralPath $libraryPath -PathType Leaf)) {
         throw "Missing MDBX2 baseline library: $libraryPath"
     }
-    & $stripTool --strip-all $libraryPath
+    & $stripTool --strip-all --keep-section=.note.gnu.build-id $libraryPath
     if ($LASTEXITCODE -ne 0) {
         throw "llvm-strip failed for ${abi}: exit code $LASTEXITCODE"
     }
@@ -222,7 +222,7 @@ $manifest = [ordered]@{
         cargo_ndk = $cargoNdkVersion
         ndk = [IO.Path]::GetFileName($NdkPath)
         android_api = $Platform
-        artifact_postprocess = 'llvm-strip --strip-all'
+        artifact_postprocess = 'llvm-strip --strip-all --keep-section=.note.gnu.build-id'
         strip_tool = $stripVersion
         symbol_inspector = $nmVersion
         linker = $linkerVersion
@@ -249,7 +249,7 @@ $reportArgs = @(
     '--cargo-version', $cargoVersion,
     '--build-profile', 'release+llvm-strip',
     '--target-platform', "android-api-$Platform-ndk-$([IO.Path]::GetFileName($NdkPath))",
-    '--artifact-postprocess', 'llvm-strip --strip-all',
+    '--artifact-postprocess', 'llvm-strip --strip-all --keep-section=.note.gnu.build-id',
     '--toolchain-detail', "ndk=$([IO.Path]::GetFileName($NdkPath))",
     '--toolchain-detail', "cargo_ndk=$cargoNdkVersion",
     '--toolchain-detail', "linker=$linkerVersion",
