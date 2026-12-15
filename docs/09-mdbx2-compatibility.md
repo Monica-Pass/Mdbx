@@ -90,7 +90,7 @@ and checks per-peer monotonic generation and inventory anchors. Clients retain
 the last verified remote value outside the vault; local and remote root hashes
 are not required to match because inventory order can differ across replicas.
 
-Future generations MUST migrate sequentially. For example, MDBX3 opening MDBX-1 executes `MDBX-1 -> MDBX-2 -> MDBX-3`.
+MDBX3 identifies the runtime. Its migrator upgrades `MDBX-1-DRAFT` and `MDBX-1` to `MDBX-2` and applies the required schema steps in order. `min_reader_version` is a format floor. Actual reading also requires support for critical extensions and encryption. Downgrade writing to v1 is outside the upgrade guarantee. See the [runtime manifest](../crates/mdbx-ffi/src/runtime_facade.rs).
 
 ### Release Golden Vault and Old Reader Boundary
 

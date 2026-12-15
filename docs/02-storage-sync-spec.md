@@ -1,5 +1,7 @@
 # MDBX Storage And Sync Specification
 
+> This document retains first-generation design and later amendments. Interpret early terms, goals and examples in their original scope. See [09](09-mdbx2-compatibility.md) for upgrades and the [client guide](../CLIENT_INTEGRATION_GUIDE.md) for current APIs.
+
 Version: `MDBX-1-DRAFT`
 
 This document defines the single-file container strategy, internal persistence rules, incremental update behavior, sync model, and attachment storage behavior.

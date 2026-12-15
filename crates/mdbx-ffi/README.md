@@ -4,7 +4,7 @@ Language: [简体中文](README.zh-CN.md) | [English](README.md)
 
 `mdbx-ffi` is the generic UniFFI boundary for non-Rust MDBX clients. It exposes the safe storage/repository facade for vault creation, unlock, Collections, generic Objects, and attachments, while keeping product-specific payload semantics in each client.
 
-This crate is intentionally not a low-level SQLite API. If a client needs tags, attachments, sync, conflicts, snapshots, or diagnostics through FFI, add explicit facade methods here with tests instead of writing MDBX tables directly from the client.
+Reuse the facades below. Extend the relevant facade with tests when a cross-platform operation is missing. Route client writes through storage.
 
 ## Current Scope
 
@@ -39,17 +39,17 @@ The exported boundary covers:
 - apply validated custom payload or generic metadata conflict resolutions
 - page bounded snapshot summaries, read one snapshot's metadata, and discover the fixed navigation limits contract
 
-The boundary does not currently expose:
+### Find an export by task
 
-- project update/delete flows
-- nested folder-specific operations beyond project containers
-- tags
-- external Blob Provider transfer and maintenance operations beyond the attachment APIs above
-- sync bundle/apply operations
-- complete snapshot creation, verification, export, and restore flows
-- diagnostics and maintenance data
+| Task | API and source |
+| --- | --- |
+| Nested folders and lifecycle | Submit `CreateProjectWithParent`, `RenameProject`, `MoveProject`, `DeleteProject` or `RestoreProject` via [write commands](src/write_facade.rs) and `execute_write_operation` |
+| Activity, comparison and recovery | [History](src/history_action_facade.rs) exposes `list_history_activity`, `describe_commit`, `list_object_history`, `compare_entry_revisions` and `restore_entry_content` |
+| Sync and external content | [Sync](src/sync_facade.rs) includes `export_manual_sync_bundle`, `apply_manual_sync_bundle`, `export_incremental_sync_segment`, `apply_incremental_sync_segment`, blob chunks and leases |
+| Manual snapshots | [Management](src/snapshot_management_facade.rs) includes `create_manual_snapshot`, `list_managed_snapshots`, `get_snapshot_structure_preview` and `restore_snapshot` |
+| Diagnostics and repair | [Maintenance](src/lifecycle_facade.rs) provides `diagnostics_summary`, `health_check`, `plan_health_repair` and `apply_health_repair` |
 
-Treat unsupported features as missing facade methods, not permission to bypass the storage layer.
+Legacy `project_tags` and generic object labels use different data models. Check the [client guide](../../CLIENT_INTEGRATION_GUIDE.md) and [target binding differences](../../docs/android/README.md).
 
 ## Data Model
 
@@ -255,10 +255,13 @@ When an entry is returned, `payload_json` is serialized back from the stored JSO
 
 ## Error Behavior
 
-All exported functions return `Result<_, MdbxFfiError>`.
+Fallible calls typically return `Result<_, MdbxFfiError>`. `mdbx_runtime_manifest()` and `info()` return records directly. Follow the generated signature for each call.
 
 - `Storage { message }`: storage, unlock, constraint, or repository failure
 - `Serialization { message }`: invalid JSON input or invalid stored JSON
+- `SyncProtocol { message }` — sync protocol failure
+- `InvalidObjectTypeId { object_type_id }` — invalid object type identifier
+- `InvalidRelationKind { relation_kind }` — invalid relation kind
 - `InvalidEntryType { entry_type }`: unknown entry type string
 - `InvalidConflictObjectType { object_type }`: unknown conflict object type filter
 - `InvalidCollectionTypeId { collection_type_id }`: invalid or non-namespaced Collection type
@@ -273,13 +276,13 @@ Common constraint errors include updating a deleted entry, deleting an already d
 
 ## Rust Usage Example
 
-The Rust tests exercise the same facade that UniFFI exports:
+Run this in a Rust binary that depends on `mdbx-ffi`. Pass a fresh file path in a test directory as the first argument. Use the sample password for synthetic data only.
 
 ```rust
 use mdbx_ffi::{create_vault, open_vault, MdbxFfiError};
 
 fn main() -> Result<(), MdbxFfiError> {
-    let path = "/tmp/example.mdbx".to_string();
+    let path = std::env::args().nth(1).expect("supply a fresh test vault path");
     let password = "correct horse battery staple".to_string();
     let device_id = "desktop-1".to_string();
 
@@ -299,9 +302,12 @@ fn main() -> Result<(), MdbxFfiError> {
     let disclosed = vault.reveal_object(entry.entry_id.clone())?;
     assert!(disclosed.object.is_some());
 
+    let vault_id = vault.info().vault_id;
     drop(vault);
     let reopened = open_vault(path, password, device_id)?;
-    assert!(!reopened.info().vault_id.is_empty());
+    assert_eq!(reopened.info().vault_id, vault_id);
+    let saved = reopened.get_object_summary(entry.entry_id)?.unwrap();
+    assert_eq!(saved.title, "Example");
     Ok(())
 }
 ```

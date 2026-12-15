@@ -1,5 +1,7 @@
 # MDBX Product Specification
 
+> This document retains first-generation design and later amendments. Interpret early terms, goals and examples in their original scope. See [09](09-mdbx2-compatibility.md) for upgrades and the [client guide](../CLIENT_INTEGRATION_GUIDE.md) for current APIs.
+
 Version: `MDBX-1-DRAFT`
 
 This document uses `MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, and `MAY` in the RFC 2119 sense.

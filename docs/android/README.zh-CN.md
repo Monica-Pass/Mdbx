@@ -1,209 +1,95 @@
-# MDBX Android 接入文档
+# Monica Android 接入 MDBX
 
-语言：[简体中文](README.zh-CN.md) | [English](README.md)
+[English](README.md) · [通用接入](../../CLIENT_INTEGRATION_GUIDE.zh-CN.md) · [Android 构建与接口](MDBX2_ANDROID_INTEGRATION.zh-CN.md) · [UniFFI 参考](../../crates/mdbx-ffi/README.zh-CN.md)
 
-本文记录 Monica for Android 当前接入 MDBX 1.0 的实际结构，供后续 Android 客户端、Monica Android 维护者和 MDBX FFI 迁移工作参考。
+## 接手一个功能时先定位版本
 
-这不是 MDBX 格式规范。格式规则仍以 [`docs/`](../README.zh-CN.md) 为准；通用客户端边界见 [`CLIENT_INTEGRATION_GUIDE.zh-CN.md`](../../CLIENT_INTEGRATION_GUIDE.zh-CN.md)；跨语言 UniFFI 边界见 [`crates/mdbx-ffi/README.zh-CN.md`](../../crates/mdbx-ffi/README.zh-CN.md)。
+以下对照基于 [MDBX a026c02](https://github.com/Monica-Pass/Mdbx/tree/a026c0269e9305621d46c2ba13a4afcb58a196f6) 和 [Monica b788e48](https://github.com/Monica-Pass/Monica/tree/b788e48b2d68c73299985048491ea35850a11bbb/Monica%20for%20Android) 的源码。表中“有”表示接口声明存在。交付前要分别核对普通版、F-Droid 目标提交和实际安装包。
 
-## 接入原则
+1. 在 `Monica for Android` 下查 `mdbx-engine/MDBX3_RUNTIME_PROVENANCE.json`、`NATIVE_INTEGRATION_332_SOURCE_MANIFEST.json`、`build.gradle` 和绑定。记录源码修订、补丁集、生成器、ABI、每个 `.so` 的哈希与绑定版本。普通版预构建库和 F-Droid 源码构建可能来自不同修订。
+2. 在 `mdbx-engine/src/main/java/uniffi/mdbx_ffi/mdbx_ffi.kt` 查函数、DTO 字段、可空性和错误类型。在所用 Rust 源中查对应 `#[uniffi::export]` 实现。遇到方法缺失，先确认当前产品是否已有另一条受保护的实现路径。
+3. 运行 `Mdbx2NativeRuntime.ensureLoaded()` 所在的正常应用路径。核对 `mdbxRuntimeManifest()` 的 `runtimeVersion`、`storageFormat`、`currentSchemaVersion` 和 `ffiAbiProfile`，再查 `mdbxBuildCapabilityManifest()`。同名库、相同 contract 或 `commit-history` 能力都不足以确认某个新增方法存在。
 
-Android 端必须遵守 MDBX 的准则：
+| 功能 | 上游 Rust UniFFI | 该版 Monica Kotlin | 接入决定 |
+| --- | --- | --- | --- |
+| 检查升级、分页摘要、授权详情 | `inspect_vault_migration`、`list_object_summaries`、`reveal_object_with_device_context` | `inspectVaultMigration`、`listObjectSummaries`、`revealObjectWithDeviceContext` | 复用应用的会话和授权入口 |
+| 历史原始页与旧预览 | `list_commit_history`、`list_commit_history_v2`、`list_commit_diff` | `listCommitHistory`、`listCommitHistoryV2`、`listCommitDiff` | 预览可能包含正文，按敏感数据处理 |
+| 活动分组、字段名详情、条目恢复 | `list_history_activity`、`list_history_groups`、`describe_commit`、`list_object_history`、`compare_entry_revisions`、`restore_entry_content`、`execute_grouped_write_operation`、`grouped_operation_id` | 缺少这一组声明 | 合入对应核心及导出，再生成绑定和测试 |
+| 受修订保护的写入 | 此上游版本缺少右侧方法 | `getVaultRevision`、`executeGuardedNativeOperationReported`、`executeGuardedExternalNativeOperationReported` | 保留应用的修订检查、操作日志和回执处理 |
+| 数据库副本与完整恢复 | `create_backup`、`create_portable_backup` | `createBackup`、`createPortableBackup`，另有 `restoreCompleteBackup` | 单文件和外部 Blob 分别清点，按目标版本的恢复契约验证 |
+| 同步、快照、诊断 | `export_manual_sync_bundle`、`apply_incremental_sync_segment`、`create_manual_snapshot`、`diagnostics_summary` | `exportManualSyncBundle`、`applyIncrementalSyncSegment`、`createManualSnapshot`、`diagnosticsSummary` | 核对仓储调用和实际产品入口 |
 
-- 4ever And 4ever：旧测试版 vault 必须长期可读。
-- 数据安全优先：准备、导入、同步、冲突解决失败时不能留下半写状态。
-- Sky 灵活但不代表不安全：默认不强制 key file 或硬件密钥，用户成本不能被无故抬高。
-- UI 和 ViewModel 不直接拼写 MDBX 底层表。
-- 密码、TOTP、Note、Document、Card、Passkey 移动到 MDBX folder 后必须同时保留 `mdbxDatabaseId` 和 `mdbxFolderId`。
-- 本地、WebDAV、OneDrive 都通过 working copy 写入，再按来源 flush。
+升级时把下游依赖的全部符号与准备打包的库做比对。上游 [ABI 检查](../../crates/mdbx-ffi/abi/README.md)只验证冻结基线。需要新增 API 时，同步所用 Rust 源和补丁，重新生成绑定，按 ABI 打包，再用旧绑定和新绑定各跑一次加载及功能测试。只替换 `.so` 无法给 Kotlin 增加声明。直接用上游产物覆盖下游库可能缺失应用依赖的接口。
 
-## 当前实现边界
+## 从页面找到负责写入的代码
 
-Monica for Android 当前没有直接使用 `mdbx-ffi`。它在 Android 代码内实现了一个 app-facing facade：
+以下路径相对 `app/src/main/java/takagi/ru/monica/`。先按文件名和函数定位，行号随版本变化。
 
-- `MdbxRepository`
-  - 用户可见 MDBX 操作的接口边界。
-  - 声明 folder、entry、secure item、passkey、attachment、tags/search、history、snapshot、sync bundle、conflict、diagnostics 等能力。
-- `MdbxVaultStore`
-  - 当前 Android 端的 SQLite facade 实现。
-  - 负责 MDBX 1.0 元数据、旧库兼容准备、写锁、事务、commit/object version/tombstone/snapshot/conflict/sync state、working copy flush。
-- `MdbxViewModel`
-  - 负责 UI 状态、创建/打开本地和远程 vault、导入回 Room、主动预加载当前 vault。
-  - 不应承载底层 MDBX 表规则。
-- `LocalMdbxDatabase`
-  - Room 侧的本地索引，不是 MDBX vault 本体。
-  - 记录 `filePath`、`workingCopyPath`、`sourceType`、`sourceId`、Tiga、unlock method、sync status 等。
-- `MdbxFileSource`
-  - WebDAV / OneDrive 文件源抽象。
-  - 负责远程读写，不负责解释 MDBX 内部结构。
+| 要做的事 | 从哪里跟进 | 要保持的行为 |
+| --- | --- | --- |
+| 选择数据库或打开旧库 | [`repository/MdbxRepositoryRouter.kt`](https://github.com/Monica-Pass/Monica/blob/b788e48b2d68c73299985048491ea35850a11bbb/Monica%20for%20Android/app/src/main/java/takagi/ru/monica/repository/MdbxRepositoryRouter.kt) 的 `repositoryFor` → [`Mdbx2Repository.kt`](https://github.com/Monica-Pass/Monica/blob/b788e48b2d68c73299985048491ea35850a11bbb/Monica%20for%20Android/app/src/main/java/takagi/ru/monica/repository/Mdbx2Repository.kt) | `RUST_MDBX2` 走 Rust。`KOTLIN_MDBX1` 在这里提示到管理页升级。新功能走应用仓储，旧 `MdbxVaultStore` 只作为历史实现参考 |
+| 列表、详情、自动填充 | [`repository/Mdbx2VaultSessionExecutor.kt`](https://github.com/Monica-Pass/Monica/blob/b788e48b2d68c73299985048491ea35850a11bbb/Monica%20for%20Android/app/src/main/java/takagi/ru/monica/repository/Mdbx2VaultSessionExecutor.kt) 的 `withNativeReadVault`、`withAutofillReadVault` | 请求、来源、库 ID 和授权必须仍有效。自动填充沿用专用请求范围。借用的句柄由会话层释放 |
+| 编辑密码 | [`repository/MdbxPasswordEditor.kt`](https://github.com/Monica-Pass/Monica/blob/b788e48b2d68c73299985048491ea35850a11bbb/Monica%20for%20Android/app/src/main/java/takagi/ru/monica/repository/MdbxPasswordEditor.kt) 的 `begin`、`load`、`saveChecked` → [`MdbxPasswordEditorPayload.kt`](https://github.com/Monica-Pass/Monica/blob/b788e48b2d68c73299985048491ea35850a11bbb/Monica%20for%20Android/app/src/main/java/takagi/ru/monica/repository/MdbxPasswordEditorPayload.kt) → [`MdbxOperationJournal.kt`](https://github.com/Monica-Pass/Monica/blob/b788e48b2d68c73299985048491ea35850a11bbb/Monica%20for%20Android/app/src/main/java/takagi/ru/monica/repository/MdbxOperationJournal.kt)、`commitNativeOperation` | 读取时留存基线，保存时复核来源、修订和会话。写前记录请求身份，提交后读回再更新应用视图 |
+| 用户写入与发布 | `Mdbx2VaultSessionExecutor.withUserMutatingVault`、`withReceiptVault`、`withPublicationVault`、`flushExternalWorkingCopy` | 区分本地提交、应用投影更新和远端发布。中断后按回执恢复，发布失败保留待同步状态 |
+| 历史和详情 | [`ui/screens/MdbxManagerScreen.kt`](https://github.com/Monica-Pass/Monica/blob/b788e48b2d68c73299985048491ea35850a11bbb/Monica%20for%20Android/app/src/main/java/takagi/ru/monica/ui/screens/MdbxManagerScreen.kt) → `Mdbx2Repository.listDeltaHistory`、`listCommitDiff` | 此版原始页每次至多 100 条，仓储总共截取 120 条。实现“更早记录”要让游标穿过仓储和页面 |
 
-后续如果把 Android 切到 `mdbx-ffi`，推荐先让 `MdbxRepository` 保持稳定，把 `MdbxVaultStore` 内部逐步替换为 FFI 调用，而不是让 UI 直接调用 FFI 或 SQL。
+`databaseId` 是应用记录 ID，`vault.info().vaultId` 是库身份，`collectionId` 和 `objectId` 是库内身份。保存、移动和重开时核对来源与目标文件夹。保留 `mdbxDatabaseId` 和 `mdbxFolderId`，沿用原生对象 ID 映射。Room 投影受 `requireRoomMirrorAllowed` 约束。校验失败时重新加载原库，避免用缓存行覆盖新版本。
 
-## 关键代码位置
+Monica 仅开放 Sky、Multi、Power。识别到 Glitter 时提示当前客户端不支持并保留原库。切库预览保持只读。锁定、退后台或切库时先撤销请求并隐藏标题、预览和正文，迟到回调在发布结果前再检查会话。设备密钥异常或解密失败时保留密文、配置和恢复材料，走原认证及恢复流程。F-Droid 的远端来源排除 OneDrive。
 
-在 Monica for Android 仓库中：
+## 可编译的 Kotlin 调用示例
 
-- `app/src/main/java/takagi/ru/monica/data/LocalMdbxDatabase.kt`
-  - Room 索引、来源类型、Tiga、unlock method、sync status。
-- `app/src/main/java/takagi/ru/monica/repository/MdbxRepository.kt`
-  - Android 端 MDBX facade。
-- `app/src/main/java/takagi/ru/monica/repository/MdbxVaultStore.kt`
-  - Android 端 MDBX SQLite 实现。
-- `app/src/main/java/takagi/ru/monica/viewmodel/MdbxViewModel.kt`
-  - 创建、打开、远程连接、导入 Room、诊断、sync、snapshot、conflict UI 状态。
-- `app/src/main/java/takagi/ru/monica/utils/MdbxFileSource.kt`
-  - MDBX 文件源抽象。
-- `app/src/main/java/takagi/ru/monica/utils/WebDavMdbxFileSource.kt`
-  - WebDAV 远程文件源。
-- `app/src/main/java/takagi/ru/monica/utils/OneDriveMdbxFileSource.kt`
-  - OneDrive 远程文件源。
-- `app/src/main/java/takagi/ru/monica/ui/screens/MdbxManagerScreen.kt`
-  - MDBX 1.0 管理首页和高级面板。
-- `docs/MDBX_1_ANDROID_ACCEPTANCE.md`
-  - Android 当前验收证据和真机验收矩阵。
+下面的独立示例用于测试库，调用放在 IO 调度器上。第一个函数只接受已完成迁移、已知身份的库。`openVault` 是可写打开，可能执行维护。Monica 页面借用现有会话时只使用里面的分页逻辑。每次加载一页，将 `nextCursor` 原样传回同一查询，锁定、写入或换库后丢弃旧游标。
 
-## 数据模型映射
+```kotlin
+import uniffi.mdbx_ffi.*
 
-Android 端维护两层状态：
+fun readPage(
+    path: String, password: String, deviceId: String, expectedVaultId: String,
+    collectionId: String, cursor: String?
+): MdbxObjectSummaryPage {
+    val migration = inspectVaultMigration(path)
+    check(migration.initialized && !migration.unknownCriticalExtensions)
+    check(!migration.requiresUpgrade)
+    return openVault(path, password, deviceId).use { vault ->
+        check(vault.info().vaultId == expectedVaultId)
+        vault.listObjectSummaries(collectionId, null, 50u, cursor)
+    }
+}
 
-1. MDBX vault 文件
-   - 真正的项目、条目、附件、commit、tombstone、snapshot、conflict、sync state 都在 `.mdbx` 文件内。
-2. Android Room 索引
-   - `local_mdbx_databases` 只记录本机如何找到和同步这个 vault。
-   - `PasswordEntry`、`SecureItem`、`PasskeyEntry` 中的 `mdbxDatabaseId` / `mdbxFolderId` 是 Android UI 和本地列表的索引字段。
+fun moveBatch(
+    vault: MdbxVault, operationId: String, sourceId: String,
+    targetId: String, entryIds: List<String>
+): MdbxWriteOperationResult {
+    require(entryIds.isNotEmpty() && entryIds.distinct().size == entryIds.size)
+    val commands = entryIds.map { MdbxWriteCommand.MoveEntry(it, sourceId, targetId) }
+    return vault.executeWriteOperation(operationId, "move-entries", commands)
+}
+```
 
-写入规则：
+`moveBatch` 展示通用 FFI 的单批语义。调用方已经取得写入授权、核对目标和限额，并在第一次提交前固定操作 ID 与命令顺序。响应丢失时按原请求重试，核对 `alreadyCommitted` 和 `commitId`。该方法没有预期修订参数。Monica 编辑器继续使用 `commitNativeOperation` 的修订保护及应用日志，避免覆盖打开编辑器后出现的新修改。
 
-- 新增或移动密码到 MDBX 时，Room 行和 MDBX 项目都必须更新。
-- folder 目标为 root 时不要把 `"root"` 当成普通 folder id 固化到 Room。
-- 非 root folder 必须进入 payload、project/object_index 元数据，并在导入回 Room 时恢复。
-- 批量移动、复制、删除应该按用户操作合并，而不是让 UI 每条数据制造一套不相关历史。
+## 示例任务：在管理页增加历史详情
 
-## Vault 创建与打开
+1. 对照上表确认下游版本。接入分组页后，UI 保存每组的 `commitIds` 和下一页游标。历史详情按用户选择的具体提交加载。详情接口尚不可用时，只展示能确认的元数据。
+2. 通过仓储把设备上下文传到 `describe_commit`，展示对象、动作、版本可用性和 `changed_fields`。`snapshot_available` 描述该对象版本材料。缺失时显示版本不可用。旧 `listCommitDiff` 的 `previousPayloadPreview` 和 `currentPayloadPreview` 属于敏感预览，避免传进常驻列表、日志或状态保存。
+3. 做单项恢复前先核对 Adapter。`MdbxPasswordEditorPayload` 优先读取 `password_plain`，旧 `password` 有独立解码流程。自定义字段有 `custom_fields` 与 `customFields`，收藏和验证器使用 `is_favorite`、`authenticator_key`。核心按[有限字段名](../../crates/mdbx-storage/src/repo/history_action.rs)处理。若两个密码键同时存在，单改 `password` 可能仍显示原密码。只有字段映射、编码和关联数据都通过往返测试后才开放对应恢复按钮。
+4. 确认时核对当前条目 `headCommitId`，并沿用应用的用户写入、回执和发布流程。冲突时刷新版本，重新比较并确认。恢复后重开，检查实际显示值、未选字段、附件引用、位置、策略和新增提交。
 
-新建 Android MDBX 1.0 vault 必须写入：
+## 验收入口
 
-- `format_version = MDBX-1`
-- `release_label = MDBX-1.0`
-- Android capability flags，例如 `android-official-1.0`、`sky-portable`、`tiga-selectable`、`legacy-test-compatible`
+在 Android 工程根目录选择匹配变体的任务。以下命令针对普通版 `app` 的 debug 变体，设备测试使用专用测试实例和合成数据。
 
-打开旧测试版 vault 时：
+```powershell
+./gradlew.bat :app:testDebugUnitTest --tests '*MdbxPasswordEditorPayloadTest'
+./gradlew.bat :app:connectedDebugAndroidTest '-Pandroid.testInstrumentationRunnerArguments.class=takagi.ru.monica.repository.Mdbx2RepositoryInstrumentedTest'
+```
 
-- `MDBX-1-DRAFT` 必须保持可读。
-- 准备流程必须是 additive preparation。
-- 可以补齐 `release_label`、capability flags、缺失的凭据材料。
-- 不能破坏旧数据，不能强制用户新增 key file 或硬件密钥。
+| 改动 | 现有测试入口 | 还要观察的结果 |
+| --- | --- | --- |
+| 打开、升级 | `Mdbx2MigrationInstrumentedTest`、`Mdbx1RetirementInstrumentedTest` | 拒绝升级、备份失败、重开后身份和数据保留 |
+| 详情、保存 | `MdbxPasswordEditorInstrumentedTest`、`Mdbx2UnknownTypeInstrumentedTest` | 锁定时迟到结果丢弃，未知字段和大整数往返，旧编辑器保存冲突 |
+| 写入中断与同步 | `MdbxProcessRecoveryInstrumentedTest`、`Mdbx2ExternalPublicationInstrumentedTest`、`Mdbx2ConflictResolutionInstrumentedTest` | 已提交未发布时重试只补发布，同一操作只出现一次 |
+| 备份和历史 | `Mdbx2BackupInstrumentedTest`、`Mdbx2RepositoryInstrumentedTest` | 验证外部内容可读，构造跨页分组、超过 120 条记录、恢复时 head 已变化的场景 |
 
-Android 当前的创建/打开路径覆盖：
-
-- 本地内部文件。
-- 本地外部 / SAF 文件。
-- WebDAV 远程文件。
-- OneDrive 远程文件。
-
-## Working Copy 与远程同步
-
-远程 vault 不应直接边读边写远端文件。Android 当前模式是：
-
-1. 下载或创建本地 working copy。
-2. 所有 SQLite 写入发生在 working copy。
-3. 写入持有 per-vault lock。
-4. SQLite 写入、commit、object version、head、tombstone 等一起成功或一起回滚。
-5. 写入完成后 checkpoint working copy。
-6. 根据 `sourceType` flush 到本地外部文件、WebDAV 或 OneDrive。
-7. 更新 `lastSyncStatus` / `lastSyncError`。
-
-实现必须避免：
-
-- 写锁释放后才 flush 同一个 working copy。
-- 只更新 Room 行但没有写 MDBX vault。
-- 只写 MDBX vault 但没有更新 Android 可见索引。
-- WebDAV 和 OneDrive 都当作同一种 source 展示或处理。
-
-## Tiga 与解锁
-
-Android 端暴露三档 Tiga：
-
-- `POWER`
-  - 最高防护，适合更强 KDF 参数和更少便利性。
-- `MULTI`
-  - 平衡默认。
-- `SKY`
-  - 灵活、低使用成本、适合网盘和多设备便携，但仍然安全。
-
-解锁方式当前包括：
-
-- master password
-- key file
-- master password + key file
-- device key
-
-默认体验要求：
-
-- 新建 Sky vault 不要求 key file。
-- 不默认强制硬件密钥。
-- 旧 vault 准备不引入额外解锁提示。
-- 硬件密钥可以作为 Multi/Power 增强能力，不能让 Sky 变成“不安全”的代名词。
-
-## UI 与管理入口
-
-完整 Android 接入应提供：
-
-- MDBX 1.0 管理首页。
-- 本地 / WebDAV / OneDrive 新建与打开。
-- 数据库详情与诊断。
-- folder / structure 管理。
-- 移动 / 复制目标选择。
-- 冲突管理。
-- 提交历史与 diff。
-- snapshot 创建、预览、恢复。
-- tags/search。
-- pending sync 和 flush 操作。
-
-入口规则：
-
-- “MDBX 1.0 数据库管理”应进入管理首页。
-- 不应自动跳进上次打开的某个库详情页。
-- 开发者工具可以隐藏在高级面板，普通用户不应直接看到 raw sync bundle 或底层 chunk 调试。
-
-## 测试与验收
-
-Android 接入至少保留这些测试层：
-
-- JVM guard test
-  - `MdbxAndroidIntegrationGuardTest`
-  - 锁住关键源码边界，防止 UI 绕过 facade、folder id 丢失、旧库兼容被破坏。
-- Instrumentation test
-  - `MdbxVaultStoreInstrumentedCompatibilityTest`
-  - 用真实 SQLite 验证旧库 additive preparation、新 Sky vault、核心 facade 写读、坏包回滚、冲突检测和解决。
-- 真机或模拟器手动验收
-  - 见 Monica Android 仓库的 `docs/MDBX_1_ANDROID_ACCEPTANCE.md`。
-
-运行设备测试前必须确认目标设备是专用测试设备或一次性 AVD。不要在用户日常使用的 AVD 上运行会安装、卸载、清数据或 instrumentation 的命令。
-
-## 不允许回退
-
-- 不允许把 `release_label = MDBX-1.0` 换成破坏旧读取器的底层 token。
-- 不允许旧测试版 vault 因缺少新增表而直接拒绝最小读取。
-- 不允许默认要求 key file 或硬件密钥。
-- 不允许 sync bundle 缺少 `project_tags` 时清空本地 tags。
-- 不允许 Passkey / TOTP / Note / Document / Card 移动到 MDBX folder 后只保存 databaseId。
-- 不允许 UI、ViewModel 或 Room DAO 直接维护 MDBX commit/tombstone/snapshot/conflict/project_tags 表。
-- 不允许远程 flush 失败时报告用户写入完全成功。
-
-## 后续 FFI 迁移建议
-
-如果 Android 后续切到 `mdbx-ffi`：
-
-1. 保持 `MdbxRepository` 作为 Android app-facing facade。
-2. 先把 create/open/unlock/project/entry 的内部实现替换为 FFI。
-3. 再扩展 FFI 的 tags、attachment、sync bundle、conflict、snapshot、diagnostics 方法。
-4. 每扩展一个 FFI 方法，补 Rust FFI smoke test 和 Android guard test。
-5. Room 索引字段仍只作为 Android UI 缓存，不应成为 MDBX 格式事实来源。
-6. 迁移期间必须继续打开 `MDBX-1-DRAFT` 和 Android 已创建的 `MDBX-1.0` vault。
-
-迁移目标不是把 SQLite 细节搬到 Kotlin，而是把更多格式规则收回 MDBX Rust workspace，同时保持 Android 低使用成本和完整管理能力。
-
-具体实施步骤、真实导出方法签名、限额常量、Tiga 授权流程和当前尚未通过 FFI
-暴露的能力清单见 `docs/android/MDBX2_ANDROID_INTEGRATION.zh-CN.md`。注意上面
-第 3 步提到的 sync bundle 目前 **不在** FFI 导出面中，迁移范围需据此收窄。
+右列是验收目标。记录实际执行的变体、设备 ABI、运行库和测试结果。新增功能缺少对应断言时补测。上游 Rust 测试、绑定编译、APK 加载和真实页面操作分别记录。

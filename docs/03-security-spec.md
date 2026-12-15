@@ -1,5 +1,7 @@
 # MDBX Security Specification
 
+> The three profiles here use policy v2. See the [Glitter policy v3 contract](TIGA-GLITTER.md) for its separate scope. [Monica Android](android/README.md) exposes Sky, Multi and Power.
+
 Version: `MDBX-1-DRAFT`
 
 This document defines the Tiga model, required cryptography, key hierarchy, and memory handling rules.

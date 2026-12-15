@@ -1,6 +1,6 @@
 # MDBX3 Runtime 设计目录
 
-MDBX3 定义为第三代运行库，继续使用 `MDBX-2` 文件格式。Android、Linux 和其他原生平台的新产物继续采用 `libmdbx_ffi.so` 运行时文件名，使采用现有 UniFFI bindings 的客户端可以原位替换 MDBX2 SO。
+MDBX3 定义为第三代运行库，继续使用 `MDBX-2` 文件格式。Android 和 Linux 延用 `libmdbx_ffi.so`。原位替换的兼容范围以[冻结绑定基线](../crates/mdbx-ffi/abi/README.md)为准。应用采用额外导出或补丁时，先比对目标绑定和产物，并在每个目标 ABI 上验证加载与调用。见 [Monica 接入对照](../docs/android/README.zh-CN.md)。
 
 本目录保存 MDBX3 的规范、限制、边界、实施记录和验收要求。实现不得修改 MDBX2 文件语义，也不得用删除功能换取体积缩减。
 
@@ -33,4 +33,4 @@ MDBX3 定义为第三代运行库，继续使用 `MDBX-2` 文件格式。Android
 
 ## 规范优先级
 
-本目录同时保留设计决策和实施证据。发生冲突时，当前 MDBX2 安全规范与兼容规范继续约束现有实现；MDBX3 的实现状态以 `implementation/PROGRESS.md`、事实文件和发布报告为准。正式发布前仍需完成真实设备与产品客户端验收。
+本目录的实施记录和报告只描述对应修订。现行约束见[文档索引](../docs/README.zh-CN.md)和[兼容契约](../docs/09-mdbx2-compatibility.zh-CN.md)。接入时用目标源码、运行库清单、生成绑定及实际产物确认能力。正式发布前仍需完成真实设备与产品客户端验收。

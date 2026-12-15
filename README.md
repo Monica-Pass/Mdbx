@@ -8,13 +8,11 @@ MDBX 是 Monica 的本地优先高级加密数据库核心。它为经过认证�
 
 当前格式代际为 **MDBX2**，存储值为 `MDBX-2`。MDBX2 可自动、事务性地升级 `MDBX-1` 与 `MDBX-1-DRAFT` vault；兼容契约见 `docs/09-mdbx2-compatibility.zh-CN.md`。
 
-MDBX3 Runtime 的实施已经开始，当前预发布运行库身份为 `3.0.0-alpha.1`。它继续写入 `MDBX-2`，并保留 `mdbx_ffi` namespace 与 Android `libmdbx_ffi.so` 文件名。客户端可通过新增的 `mdbx_runtime_manifest` 查询运行库、schema 和 ABI 身份；原有 bindings 与 build capability 接口保持不变。
+本修订的 MDBX3 Runtime 预发布版本为 `3.0.0-alpha.1`。它继续写入 `MDBX-2`，并保留 `mdbx_ffi` namespace 与 Android `libmdbx_ffi.so` 文件名。客户端可通过新增的 `mdbx_runtime_manifest` 查询运行库、schema 和 ABI 身份；原有 bindings 与 build capability 接口保持不变。
 
 Android 的单个 ELF SO 不能跨 ARM32、ARM64 和 x86_64 运行。MDBX3 正式构建会同时生成三个按 ABI 分发的薄包和一个兼容全量包；F-Droid/直接 APK 应使用多 APK variant，使每台设备只安装一个 SO。设计与资产结构见 `mdbx3-runtime-design/07-android-abi-distribution.zh-CN.md`。
 
-规范性文档在 `docs/`。
-
-MDBX 的准则是 **4ever And 4ever**：旧 vault 必须长期可读，新增能力必须尽量保留兼容路径，数据安全永远优先于一时方便。
+**4ever And 4ever，4ever Monica**。新版本负责读取和升级旧库，保留用户数据和恢复材料。旧绑定兼容与文件迁移分别验证。升级后的库无需支持降级写回。
 
 ## Workspace 结构
 
@@ -33,38 +31,18 @@ MDBX 的准则是 **4ever And 4ever**：旧 vault 必须长期可读，新增能
 - crate-local `tests/`
   - 兼容性、crypto vector、并发、恢复场景跟随各 crate 放置。
 
-## 本目录文档
+## 从哪里开始
 
-- `CLIENT_INTEGRATION_GUIDE.md`
-  - 英文版客户端接入指南。
-- `CLIENT_INTEGRATION_GUIDE.zh-CN.md`
-  - 中文版客户端接入指南。
-- `crates/mdbx-ffi/README.md` / `crates/mdbx-ffi/README.zh-CN.md`
-  - 面向非 Rust 客户端的 UniFFI 边界参考。
-- `docs/android/README.zh-CN.md` / `docs/android/README.md`
-  - Monica for Android 当前 MDBX 1.0 接入结构、working copy、Room 索引和后续 FFI 迁移建议。
-- `docs/android/MDBX2_ANDROID_INTEGRATION.zh-CN.md`
-  - 面向 Android 客户端实现方的 MDBX2 `mdbx-ffi` 接入实施文档。
-
-## 规范文档
-
-修改存储行为前必须先读 `docs/`：
-
-- `docs/README.md` / `docs/README.zh-CN.md`
-- `docs/01-product-spec.zh-CN.md`
-- `docs/02-storage-sync-spec.zh-CN.md`
-- `docs/03-security-spec.zh-CN.md`
-- `docs/06-sqlite-schema-v1.zh-CN.md`
-- `docs/09-mdbx2-compatibility.zh-CN.md`
-
-`docs/` 定义格式和产品约束；Rust workspace 负责实现这些约束，并提供实际客户端接入说明。
+- **维护 Monica Android** 先查[应用调用路径、绑定差异与 Kotlin 示例](docs/android/README.zh-CN.md)，再查[构建、打包与接口参考](docs/android/MDBX2_ANDROID_INTEGRATION.zh-CN.md)。
+- **开发新客户端** 按[客户端接入指南](CLIENT_INTEGRATION_GUIDE.zh-CN.md)完成首次打开、分页、授权、写入、重开和恢复。函数与错误见 [UniFFI 参考](crates/mdbx-ffi/README.zh-CN.md)。
+- **修改核心或升级旧库** 查[文档索引](docs/README.zh-CN.md)、[兼容与迁移契约](docs/09-mdbx2-compatibility.zh-CN.md)和[运行库设计](mdbx3-runtime-design/README.md)。初版 SQL 和早期路线图用于追溯。
 
 ## 客户端支持等级
 
 MDBX 支持需要明确标注：
 
 - **只读支持**
-  - 打开、解锁 vault。
+  - 保证源库只读。`open_vault` 可能触发迁移或维护，源库预检用 `inspect_vault_migration`。需要浏览时使用已验证的只读路径或独立副本。
   - 显示文件夹、条目、附件元数据。
   - 不写表、不写 commit、不写 tombstone、不写 snapshot、不处理 conflict。
 - **基础读写支持**
@@ -112,8 +90,7 @@ cargo run -p mdbx-cli -- --help
 
 ## 提交门禁
 
-`master` 的 push 和 pull request 由 `.github/workflows/ci.yml` 在 Linux、Rust
-1.86.0 上执行以下八项，全部通过才算合格：
+`master` 的 [CI](.github/workflows/ci.yml) 在 Linux、Rust 1.86.0 上运行四组任务。前三组覆盖格式与静态检查、测试和裁剪构建。第四组构建 `mdbx3-release` 动态库并核对[冻结的 MDBX2 绑定基线](crates/mdbx-ffi/abi/README.md)。下游新增符号和 Android 设备加载需要在客户端另行验证。
 
 ```text
 cargo fmt --all -- --check
@@ -156,7 +133,7 @@ cargo check -p mdbx-ffi --no-default-features
 - MDBX-1 / MDBX-1-DRAFT 在可写打开时自动升级为 MDBX-2；迁移幂等，未知 critical extension 会拒绝写入。
 - Tiga2 将 Sky/Multi/Power 展开为版本化运行时策略，覆盖会话、显示、剪贴板、导出、附件、恢复、设备保证和审计。
 - Tiga2 策略覆盖默认只能加强；精确降级例外、授权决定和审计事件进入同步，冲突采用更严格结果。
-- MDBX-1 和早期 MDBX-2 schema 2 原子升级到 schema 3；旧弱覆盖与不合规解锁配置进入整改状态，不会突然锁死用户。
+- 可写打开按迁移链升级到目标 schema。本修订为 17，接入时读取 `mdbx_runtime_manifest().current_schema_version`。旧弱覆盖与不合规解锁配置进入整改状态，不会突然锁死用户。
 - snapshot 创建和恢复为原子操作；恢复会重建精确 active set、tags 和 attachment chunks，并为所有受影响对象记录统一 restore head 与 object version。
 - CLI sync bundle 只使用 storage core 的标准 state payload 和 `SyncApplyRepo`，不再维护第二套直接 SQL apply 路径。
 
@@ -167,7 +144,7 @@ cargo check -p mdbx-ffi --no-default-features
 - entry/project/attachment conflict resolution 已有 repo 写回 API；解决冲突会写 merge commit、更新对象 head、记录 object version，再标记 conflict resolved。attachment incoming-wins 不会在缺少本地内容材料时伪造远端内容。
 - project、entry、attachment 的高风险用户可见 mutation 已包裹为原子事务，commit、对象行、head、object version 会一起成功或一起回滚。
 - `project_tags` 已进入 sync state；新 payload 会携带每个 project 的完整 tag 集合，旧 payload 缺少 tag 字段时不会清空本地标签。用户可见 tag 修改应使用 tracked tag API；会话临时搜索索引不进入历史。
-- 初始化 key epoch 使用 `mdbx-init-marker-v1` 随机 marker；配置或变更 unlock method 后会绑定 `mdbx-active-key-epoch-v1` active epoch wrapping。完整 key rotation / retirement 仍是后续边界。
+- 初始化 key epoch 使用 `mdbx-init-marker-v1` 随机 marker；配置或变更 unlock method 后会绑定 `mdbx-active-key-epoch-v1` active epoch wrapping。`rotate_key_epoch` 轮换活动密钥并保留旧 wrapper 供历史读取。同步顺序见 [UniFFI 接口](crates/mdbx-ffi/README.zh-CN.md)。
 - 正式解锁后的新字段使用携带 epoch ID 的 `MDBXFE2` 外层 envelope；旧 `MDBXAE1` 密文继续读取，`field-key-epochs-v1` 关键扩展阻止旧 MDBX2 writer 覆盖新格式字段。
 
 ## 实现规则
@@ -192,7 +169,7 @@ cargo check -p mdbx-ffi --no-default-features
 - `tiga_policy_exceptions`
 - `security_audit_events`
 
-批量用户操作通常应该生成一个用户级 commit，而不是每个对象一个 commit。
+同库批量操作在限额内合成一个提交。超限拆批时记录分组身份和各批回执，每批单独提交。
 
 Android 或其他客户端接入时，应通过 repo/storage API 处理 entry/project/attachment CRUD、tracked tag 修改和 conflict resolution。不要只更新 `conflicts.resolution`，也不要直接改 `project_tags` 后跳过 commit/sync state。
 
@@ -204,7 +181,7 @@ Monica for Android 的当前接入样板见 `docs/android/README.zh-CN.md`。
 
 - `history show <commit>` 列出对象、操作、版本可用性和变更字段名。未知内容以 `other` 或 `payload` 表示。
 - `history object <entry>` 列出该条目保留的版本。`history diff <entry> <from> <to>` 比较两个版本，输出字段名并隐藏字段值。
-- `history restore <entry> <source> --expected-head <current> --operation-id <uuid> --field password` 将指定版本的密码写成新提交。省略 `--field` 会恢复标题和内容。当前位置与策略由当前版本决定。提交前重新检查条目版本，原请求重试时复用同一个操作 ID。
+- `history restore <entry> <source> --expected-head <current> --operation-id <uuid> --field password` 对使用字面键 `password` 的载荷生成恢复提交。先验证 Adapter 的键名和编码，尤其是 Monica 的 `password_plain`。省略 `--field` 会恢复标题和内容。当前位置与策略由当前版本决定。提交前重新检查条目版本，原请求重试时复用同一个操作 ID。
 
 UniFFI 客户端可调用 `list_history_activity`、`list_history_groups`、`describe_commit`、`list_object_history`、`compare_entry_revisions` 和 `restore_entry_content`。批量命令优先通过一次 `execute_write_operation` 提交。分批时用 `execute_grouped_write_operation`，为同一次操作保存一个 UUID 和每批的独立序号，重试时复用原序号与原命令。每批单独提交，列表按组显示，已成功的批次可通过回执确认。
 
@@ -214,7 +191,7 @@ UniFFI 客户端可调用 `list_history_activity`、`list_history_groups`、`des
 
 - 能打开 Monica 创建的 MDBX vault。
 - 能创建嵌套文件夹，并把嵌套文件夹作为目标。
-- 批量移动、复制、删除会合并成用户级 commit。
+- 限额内的批量移动、复制、删除合成一次提交，分批操作可以追溯每批结果。
 - tombstone 能防止删除对象被复活。
 - 两个客户端读取同一 vault 数量一致。
 - 能检测并展示冲突。

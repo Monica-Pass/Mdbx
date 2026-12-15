@@ -1,5 +1,7 @@
 # MDBX Roadmap And Acceptance
 
+> Historical roadmap. Use the [maintenance rules](00-agent-rules.md) and [documentation index](README.md) for current requirements and implementation status.
+
 Version: `MDBX-1-DRAFT`
 
 This document defines what to build first, what can wait, how to validate completion, and how to assign work to lower-capability models.

@@ -1,19 +1,48 @@
 # MDBX 客户端接入指南
 
-本文面向准备在其他客户端接入 Monica MDBX 的实现者。
+[English](CLIENT_INTEGRATION_GUIDE.md) · [Monica Android 接入与 Kotlin 示例](docs/android/README.zh-CN.md) · [UniFFI 接口](crates/mdbx-ffi/README.zh-CN.md) · [升级契约](docs/09-mdbx2-compatibility.zh-CN.md)
 
-目标不是重复完整 schema 规范，而是回答三个问题：
+## 从空白工程到第一次重开
 
-- 一个客户端怎样才算“正确接入 MDBX”。
-- 用户界面必须提供哪些管理能力。
-- 哪些实现捷径会破坏同步、历史、快照或跨客户端一致性。
+以下使用上游 UniFFI 的 Rust 名称。顶层函数负责构建检查、创建、打开和迁移。取得 `MdbxVault` 后通过实例方法操作。Rust 客户端也可直接使用对应的 storage 仓储。先用独立的合成库跑通这条路径。
 
-更底层的格式规范请同时阅读：
+| 步骤 | 调用顺序 | 成功条件和失败处理 |
+| --- | --- | --- |
+| 1. 确认产物 | `mdbx_runtime_manifest()`、`mdbx_build_capability_manifest()` | 记录运行库、格式、schema、ABI 及编译能力。旧绑定可能缺少新增函数。核对生成绑定和加载的库后再启用具体功能 |
+| 2. 新建或检查 | 新路径调用 `create_vault(path, password, device_id)`，已有文件先 `inspect_vault_migration(path)` | 新建返回已解锁句柄。已有文件未初始化、格式未知、schema 超前或关键扩展未知时保留原件并停止。设备 ID 在同一安装内稳定，不同设备独立 |
+| 3. 升级或打开 | 需要升级时确认并 `create_portable_backup(source_path, destination)`，检查备份成功后 `upgrade_vault(path)`，再 `open_vault(path, password, device_id)` | 复查目标格式、schema 和 `info().vault_id`。可写打开在口令验证前就可能迁移。只读预检用 inspect。备份、认证或升级失败时保留原文件和恢复材料 |
+| 4. 发现与分页 | 注册所用 Extension Profile，声明真实能力。`list_collection_summaries(50, None)` → `list_object_summaries(collection_id, None, 50, None)` | 用 `next_cursor` 继续同一查询，终止于 `None`。标题仍属敏感内容。未知类型可保留并展示有限元数据，编辑须由能无损写回的 Adapter 执行 |
+| 5. 查看详情 | `reveal_object_with_device_context(object_id, device)` | 检查 `authorization` 并执行全部约束，获准且 `object` 存在才展示。重新认证后重新请求。复制、导出和附件使用各自的操作授权 |
+| 6. 保存与重开 | 准备操作身份 → `execute_write_operation(operation_id, operation_kind, commands)` → 检查回执 → 重新读取摘要 | 新对象沿用请求中的稳定 ID。重开后检查对象、标题、类型、位置、版本和已授权的正文。锁定或切库时撤销展示，释放拥有的句柄并丢弃过期返回值 |
 
-- `docs/01-product-spec.zh-CN.md`
-- `docs/02-storage-sync-spec.zh-CN.md`
-- `docs/03-security-spec.zh-CN.md`
-- `docs/06-sqlite-schema-v1.zh-CN.md`
+### 编辑、并发与超时
+
+读取时记录库身份、对象 ID、`head_commit_id`、类型、payload schema 和完整原始 JSON。只修改已理解的键，保留缺失与 null 的区别、嵌套未知成员及精确数字。Rust 侧采用[无损解析](docs/LOSSLESS-JSON.md)。对无法按原语义写回的内容限制编辑。业务版本升级使用专用迁移计划。
+
+`execute_write_operation` 提供单批原子性和请求去重，参数中没有预期 head。重读基线可发现已经发生的变化，读取与提交之间仍可能有其他写入。需要原子修订保护时使用目标客户端已有的受保护写入路径，缺少该能力时限制并发编辑。发现冲突后刷新并让用户重新决定。新意图使用新 ID。
+
+| 现象 | 处理 |
+| --- | --- |
+| 提交响应丢失 | 复用同一库、分支、操作 ID、类型、对象 ID、命令顺序和内容。核对 `already_committed`、`commit_id`。单独保存非敏感回执。无法重建原请求时先核对结果 |
+| 同时编辑对象与附件 | `execute_composite_write_operation` 在一个提交中处理两类命令。外部 Blob 的传输与远端发布另行验证 |
+| 超出单批限额 | 读取 `default_write_operation_limits()`。允许部分完成时用非零 UUID 和固定的 `part` 调用 `execute_grouped_write_operation(group_id, part, operation_kind, commands)`。每批独立提交，保留成功回执，只重试未确认批。必须全成全败时在写前拒绝拆批 |
+| 远端文件改变或发布失败 | 保留本地提交和待发布状态。核对源修订，必要时合并，核验结果后再更新远端状态。同步包、数据库备份、快照和外部附件各有独立完整性边界 |
+
+## 从活动记录定位到条目恢复
+
+1. 默认页 `list_history_activity(50, None)` 折叠普通单条保存。`list_history_groups` 展开每日记录并保留显式分组。两者按原始提交分页，每页 1–100。进度按游标推进。保留所有 `commit_ids`，按提交 ID 去重。显式组或 UTC 日期还要匹配设备、分支和操作类型。分支身份无法确认时分开展示。`object_count` 仅页内去重。
+2. `describe_commit(commit_id, device)` 给出每个对象的动作、版本材料是否存在和变更字段名。未知内容用 `other` 或 `payload` 概括。旧 `list_commit_diff` 可能携带正文预览，按敏感内容处理。全库列表使用分页 API，单沿分支 HEAD 的父链可能遗漏其他对象的版本。
+3. `list_object_history("entry", entry_id, 50, None)` 列出保留的对象版本元数据，游标绑定库、对象类型和 ID。`compare_entry_revisions(entry_id, from_commit, to_commit, device)` 返回字段名。源版本缺失时停止恢复。
+4. 用户确认后调用 `restore_entry_content(entry_id, source_commit, expected_head, operation_id, field, device)`。`expected_head` 取用户确认时所见的当前条目 `head_commit_id`。并发变化时重新比较。`field = None` 恢复标题和载荷，沿用当前位置和策略。指定字段只支持 `title` 或[核心识别的键](crates/mdbx-storage/src/repo/history_action.rs)。先核对 Adapter 的别名和编码。恢复形成新提交，随后验证引用与附件内容。
+
+### 可复现的第一轮验收
+
+```sh
+cargo test --locked -p mdbx-ffi --test ffi_smoke
+cargo test --locked -p mdbx-storage history_
+```
+
+[FFI 集成测试](crates/mdbx-ffi/tests/ffi_smoke.rs)中 `write_operation_coalesces_commands_and_retries_idempotently` 展示一次创建容器和条目并重试，`write_operation_rolls_back_every_command_on_failure` 展示批内失败，`generic_object_summaries_are_paginated_and_query_bound` 展示游标约束。另用实际客户端验证锁定期间迟到的详情、跨页分组和备份重开。下文按产品支持等级展开，完整管理面板适用于声明完整 Monica 兼容的客户端。
 
 ## 1. 接入边界
 
@@ -38,6 +67,8 @@ MDBX 不是“把密码表塞进一个 SQLite 文件”。
 ## 2. 推荐接入层级
 
 ### 2.1 L0：只读查看器
+
+只读承诺覆盖源文件。`inspect_vault_migration` 只检查迁移状态。浏览内容使用经过验证的只读入口，或在独立副本上打开并禁止回写。`open_vault` 可能升级或维护数据库。
 
 只读查看器 MAY 只实现：
 
@@ -125,7 +156,7 @@ MDBX 不是“把密码表塞进一个 SQLite 文件”。
 
 客户端 SHOULD 优先通过 storage / repo API 写入，而不是直接拼 SQL。
 
-使用 `mdbx-ffi` 时，应把它视为 Vault、Collection Profile 和 ObjectRecord 操作的客户端边界。领域 Adapter 在修改 profiled Collection 前注册当前进程实际提供的 ExtensionCapabilityId；缺少 Adapter 时继续保留未知密文，不得伪造能力绕过写入限制。如果客户端需要通过 FFI 使用 tag、attachment、sync、conflict、snapshot 或 diagnostics，应该新增明确的 facade 方法和测试，而不是让客户端直接写对应 SQLite 表。
+使用 `mdbx-ffi` 时，应把它视为 Vault、Collection Profile 和 ObjectRecord 操作的客户端边界。领域 Adapter 在修改 profiled Collection 前注册当前进程实际提供的 ExtensionCapabilityId；缺少 Adapter 时继续保留未知密文，不得伪造能力绕过写入限制。先查[现有接口](crates/mdbx-ffi/README.zh-CN.md)、[附件](crates/mdbx-ffi/src/attachment_facade.rs)和[冲突处理](crates/mdbx-ffi/src/conflict_facade.rs)。确认所需操作缺失时，补充对应 facade 和测试。
 
 ### 3.1 有界 Collection 发现
 
@@ -182,10 +213,6 @@ CLI 的 `snapshot list` 已使用这条有界路径。既有 `SnapshotRepo` 完�
 
 当前导出 API、JSON payload 契约、UniFFI binding 生成命令、iOS 打包注意事项和扩展 facade 的规则见 `crates/mdbx-ffi/README.zh-CN.md`。
 
-Monica for Android 的当前 MDBX 1.0 接入样板见 `docs/android/README.zh-CN.md`。它记录 Android 端如何在 `MdbxRepository` / `MdbxVaultStore` 边界内处理 Room 索引、working copy、WebDAV、OneDrive、旧测试版 vault 和后续 FFI 迁移。
-
-新建 Android 客户端通过 `mdbx-ffi` 接入 MDBX2 的实施文档见 `docs/android/MDBX2_ANDROID_INTEGRATION.zh-CN.md`。它记录构建与 Kotlin binding 生成、迁移编排、有界读取、批量写入、Tiga 授权，以及当前尚未通过 FFI 暴露的能力清单。
-
 除非正在实现底层库，否则客户端代码 SHOULD NOT 直接写这些表：
 
 - `commits`
@@ -213,7 +240,7 @@ Android 接入时尤其要避免把 MDBX 当成普通 Room 表集合。entry/pro
 
 commit 粒度应该按“用户意图”划分，而不是按“内部对象数量”划分。
 
-MUST 合并成单个 commit 的典型操作：
+同一库内符合单批限制时，以下操作应合并为一个 commit。
 
 - 批量删除
 - 批量移动
@@ -486,19 +513,7 @@ resource-limit 或 malformed-row error 时，应显示需要 repair 的状态，
 - 影响对象数量
 - 变更摘要
 
-点进详情后 SHOULD 显示字段级 unified diff 风格：
-
-```text
-标题:
--   null
-+   example.com
-
-用户名:
--   old@example.com
-+   new@example.com
-```
-
-注意：这里是 unified diff 的结构，不是代码视图。UI 应解析字段名和字段值，降低普通用户理解成本。
+默认用 `describe_commit` 显示动作、版本可用性和变更字段名。例如“登录条目已更新 · 标题、密码”，或“旧版本材料不可用”。`compare_entry_revisions` 同样只返回字段名。需要展示原值时，由支持该能力的客户端在用户明确请求并完成授权后单独读取。锁定时清除展示和待处理请求。
 
 删除对象 SHOULD 显示为“删除了密码条目 / 文件夹”，不应把“删除状态 true/false”作为主要字段变更展示。
 
@@ -657,7 +672,7 @@ Tiga2 不只是模式显示。成功解锁后，客户端 MUST 保留 `VaultSess
 
 - 批量写入
 - 单事务提交
-- 单用户动作单 commit
+- 每个原子批次一个 commit
 - 写完后增量刷新 UI
 
 客户端 SHOULD NOT：
@@ -680,7 +695,7 @@ Tiga2 不只是模式显示。成功解锁后，客户端 MUST 保留 `VaultSess
 - 完成
 - 失败
 
-完整同步状态由 storage core 施加独立资源限制。默认状态编码上限为 96 MiB、逻辑行数上限为 250,000；桌面端需要更大批次时，应同时为状态收集、状态解码和 apply 传入同一个 `SyncStateLimits`，仍受 512 MiB 和 2,000,000 行硬上限约束。超限或保留状态身份错误会使整个同步事务回滚。增量状态传输协议尚未进入当前格式，客户端应把资源限制错误显示为可重试的同步容量问题。
+完整同步状态由 storage core 施加独立资源限制。默认状态编码上限为 96 MiB、逻辑行数上限为 250,000；桌面端需要更大批次时，应同时为状态收集、状态解码和 apply 传入同一个 `SyncStateLimits`，仍受 512 MiB 和 2,000,000 行硬上限约束。超限或保留状态身份错误会使整个同步事务回滚。完整状态用于初始引导和旧对端回退。增量 v4 需双方支持 commit 分页、delta 分页、bundle v4 和续传。只有分段持久应用成功后，才一起保存返回的 checkpoint 和续传状态。
 
 重传接收端可能已经保存的 commit 时，客户端必须精确保留原始 serialized commit 字段、
 完整性标签和 parent 集合。后续 segment 可以附加之前缺少的对象 payload 或 state delta；较新
@@ -720,7 +735,7 @@ causal validation error 时，应把该同步输入报告为无效，不能改�
 
 客户端应先用 `inspect_migration_path` 或 UniFFI 的 `inspect_vault_migration` 做只读迁移检查。需要升级时，通过 `BackupService::create_portable_copy_path` 或 UniFFI 的 `create_portable_backup` 创建精确迁移前归档。备份发布且取得确认后，再调用 `upgrade_path` 或 UniFFI 的 `upgrade_vault`；两者都会委托同一个 storage-core 事务迁移器。`VaultConnection::open` 仍保留自动升级兼容路径，供简单调用方使用。
 
-只读备份复制密文与现有解锁方式，不解密业务记录，因此无需用户凭据。结果保留源格式代际，并包含已经提交的 WAL 页面。需要保留 MDBX1 归档时，客户端必须在该步骤完成前避免调用自动 open。
+只读备份复制密文与现有解锁方式，不解密业务记录，因此无需用户凭据。结果保留源格式代际，并包含已经提交的 WAL 页面。外部 Blob 需单独清点、复制并验证引用和内容。需要保留 MDBX1 归档时，客户端必须在该步骤完成前避免调用自动 open。
 
 ### 7.2 ID 稳定性
 

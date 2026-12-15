@@ -54,7 +54,7 @@ tiga_policy_version = 2
 
 升级器 MUST 幂等。重复打开已经升级的 vault 不得重复迁移或改变用户数据。
 
-未来 MDBX3 打开 MDBX-1 时 MUST 顺序执行 `MDBX-1 -> MDBX-2 -> MDBX-3`，不得跳过中间代际迁移。
+MDBX3 是运行库版本，仍由同一个迁移器把 `MDBX-1-DRAFT` 和 `MDBX-1` 升级到 `MDBX-2`，并按顺序执行适用的 schema 迁移。`min_reader_version` 表示格式读取下限。实际可读性还受关键扩展和加密能力约束。升级后的写入以当前格式为准，兼容承诺不要求提供 v2 → v1 降级写入。参见[运行库清单](../crates/mdbx-ffi/src/runtime_facade.rs)。
 
 早期 schema 2 或 schema 3 的 MDBX2 vault 会原地升级到 schema 4，不改变 `MDBX-2`
 格式标记。schema 4 增加 operation-level commit 元数据和设备原子序列状态，同时继续保留旧

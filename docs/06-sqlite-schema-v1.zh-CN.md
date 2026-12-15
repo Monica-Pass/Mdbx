@@ -1,5 +1,7 @@
 # MDBX SQLite 初版 Schema 规范
 
+> 历史资料。以下内容记录初期设计与工作计划，文中的执行顺序、SQL 草案和阶段结论仅供追溯。现行规则见[维护规则](00-agent-rules.zh-CN.md)和[文档索引](README.zh-CN.md)。
+
 版本：`MDBX-1-DRAFT`
 
 本文定义 MDBX 在 `SQLite + 自定义加密层` 路线下的第一版逻辑 schema。

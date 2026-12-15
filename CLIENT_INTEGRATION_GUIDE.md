@@ -1,19 +1,41 @@
-# MDBX Client Integration Guide
+# MDBX client integration guide
 
-This document is for implementers who want to support Monica MDBX in another client.
+[简体中文](CLIENT_INTEGRATION_GUIDE.zh-CN.md) · [Monica Android](docs/android/README.md) · [UniFFI reference](crates/mdbx-ffi/README.md) · [Upgrade contract](docs/09-mdbx2-compatibility.md)
 
-It does not replace the full format specifications. It answers three practical questions:
+## First vault round trip
 
-- What counts as a correct MDBX integration.
-- Which management screens a user-facing client must provide.
-- Which shortcuts will break sync, history, snapshots, recovery, or cross-client consistency.
+Use a synthetic vault. Names below follow upstream Rust UniFFI exports. Creation and opening return unlocked `MdbxVault` handles.
 
-Read these lower-level specs as well:
+1. Compare `mdbx_runtime_manifest()` and `mdbx_build_capability_manifest()` with the target bindings and packaged library. Track runtime, storage format, schema, ABI and compiled modules separately. Old bindings can lack new calls.
+2. For a fresh path call `create_vault(path, password, device_id)`. Keep device identity stable across restarts and unique across devices. For an existing file call `inspect_vault_migration(path)` first. Stop on uninitialized input, unknown critical extensions, unknown formats or newer schemas. Preserve originals and recovery materials.
+3. If migration is required, obtain confirmation, complete `create_portable_backup(source_path, destination)` and call `upgrade_vault(path)`. Recheck migration status. `open_vault(path, password, device_id)` can migrate before password verification. Check `info().vault_id` before using the handle.
+4. Register applicable profiles and declare actual Adapter capabilities. Call `list_collection_summaries(50, None)` then `list_object_summaries(collection_id, None, 50, None)`. Pass `next_cursor` into the same query until absent. Protect titles. Keep unknown types intact and limit editing to supported schemas.
+5. Call `reveal_object_with_device_context(object_id, device)`. Check `authorization`, satisfy all constraints and require a present `object`. Request fresh authorization for separate actions such as copy or export. On lock or vault switch, clear visible state, invalidate late responses and release owned handles.
+6. Keep the original JSON, type, schema, IDs and `head_commit_id`. Patch known keys using [lossless JSON](docs/LOSSLESS-JSON.md). Preserve nested unknown members, exact numbers, null and missing values. After saving, reopen and check identity, location, revision and authorized content.
 
-- `docs/01-product-spec.md`
-- `docs/02-storage-sync-spec.md`
-- `docs/03-security-spec.md`
-- `docs/06-sqlite-schema-v1.zh-CN.md`
+### Saving, concurrency and timeouts
+
+`execute_write_operation(operation_id, operation_kind, commands)` commits one atomic batch. It takes no expected head. A client reread can detect earlier changes while leaving a race before submission. Use revision-guarded writes where required and restrict concurrent editing when unavailable. On conflict, refresh and ask the user to resolve it. Assign a fresh ID to a changed intent.
+
+- On a lost response, retry the exact vault, branch, operation ID, kind, object IDs, ordered commands and content. Check `already_committed` and `commit_id`. Keep non-sensitive receipts. Reconcile first if the original request cannot be reconstructed.
+- Combine objects and attachments through `execute_composite_write_operation`. Verify external blob delivery and remote publication independently. Retain local commits and pending status after upload failure.
+- Check `default_write_operation_limits()`. When partial completion is acceptable, call `execute_grouped_write_operation(group_id, part, operation_kind, commands)` with one non-nil UUID and stable part numbers. Each part commits separately. Retry unconfirmed parts unchanged. Reject splitting when all-or-nothing behavior is required.
+
+## From activity to entry recovery
+
+1. `list_history_activity(50, None)` folds ordinary single-entry saves. `list_history_groups` expands daily activity and retains explicit groups. Pages cover 1–100 physical commits. Follow cursors, retain `commit_ids` and deduplicate by ID. Join matching group or UTC day, device, branch and operation kind only when identity is clear. `object_count` is unique within a page only.
+2. `describe_commit(commit_id, device)` returns actions, version availability and changed field names. Unknown content is summarized as `other` or `payload`. Treat legacy `list_commit_diff` previews as sensitive. Use paged history for the whole vault. Traversing one branch head can omit other object revisions.
+3. `list_object_history("entry", entry_id, 50, None)` lists retained revision metadata. Cursors are specific to vault, object type and ID. `compare_entry_revisions(entry_id, from_commit, to_commit, device)` returns field names. Stop if the source revision is unavailable.
+4. After confirmation call `restore_entry_content(entry_id, source_commit, expected_head, operation_id, field, device)`. Pass the current entry `head_commit_id` reviewed by the user. Recompare on concurrent change. `None` restores title and payload while retaining current location and policy. A selected field must be `title` or a [recognized key](crates/mdbx-storage/src/repo/history_action.rs). Verify Adapter aliases and encoding first. Check the new commit, references and attachments after restoration.
+
+### Reproduce the first checks
+
+```sh
+cargo test --locked -p mdbx-ffi --test ffi_smoke
+cargo test --locked -p mdbx-storage history_
+```
+
+See [facade tests](crates/mdbx-ffi/tests/ffi_smoke.rs) for `write_operation_coalesces_commands_and_retries_idempotently`, `write_operation_rolls_back_every_command_on_failure` and `generic_object_summaries_are_paginated_and_query_bound`. Exercise late disclosures, cross-page grouping and backup reopen in the actual client. The full management checklist below applies to clients claiming full Monica compatibility.
 
 ## 1. Integration Boundary
 
@@ -38,6 +60,8 @@ A client may be read-only. Once a client supports writes, it must preserve histo
 ## 2. Recommended Integration Levels
 
 ### 2.1 L0: Read-Only Viewer
+
+Protect the source file. `inspect_vault_migration` checks migration status only. Browse through a verified read-only path or open an isolated copy with publication disabled. `open_vault` may upgrade or maintain the database.
 
 A read-only viewer may implement only:
 
@@ -121,11 +145,11 @@ The Rust workspace is split by responsibility:
 - `crates/mdbx-storage`
   - SQLite schema, vault initialization, repositories, search, snapshots, conflicts, recovery
 - `crates/mdbx-ffi`
-  - generic UniFFI facade for non-Rust clients; expose or extend this boundary before falling back to client-side SQL
+  - generic UniFFI facade for non-Rust clients; extend the facade for missing operations
 
 Clients should prefer storage / repository APIs over hand-written SQL.
 
-When using `mdbx-ffi`, treat it as the client boundary for Vault, Collection Profile, and ObjectRecord operations. A domain Adapter registers the ExtensionCapabilityIds actually present in the current process before mutating a profiled Collection. Missing Adapters preserve unknown ciphertext and must not be bypassed by false capability declarations. If a client needs tags, attachments, sync, conflicts, snapshots, or diagnostics through FFI, add explicit facade methods and tests instead of writing the corresponding SQLite tables from the client.
+When using `mdbx-ffi`, treat it as the client boundary for Vault, Collection Profile, and ObjectRecord operations. A domain Adapter registers the ExtensionCapabilityIds actually present in the current process before mutating a profiled Collection. Missing Adapters preserve unknown ciphertext and must not be bypassed by false capability declarations. Check the [existing exports](crates/mdbx-ffi/README.md), [attachment methods](crates/mdbx-ffi/src/attachment_facade.rs) and [conflict facade](crates/mdbx-ffi/src/conflict_facade.rs) first. Extend the facade and its tests for missing operations.
 
 ### 3.1 Bounded Collection Discovery
 
@@ -196,7 +220,6 @@ snapshot row.
 
 See `crates/mdbx-ffi/README.md` for the current exported API, JSON payload contract, UniFFI binding generation commands, iOS packaging notes, and rules for extending the facade.
 
-For the current Monica for Android MDBX 1.0 integration reference, see `docs/android/README.md`. It documents the Android-side `MdbxRepository` / `MdbxVaultStore` boundary, Room indexes, working-copy model, WebDAV, OneDrive, legacy test-version vaults, and future FFI migration path.
 
 Unless you are implementing the low-level storage library itself, client code should not directly write these tables:
 
@@ -225,7 +248,7 @@ The current storage-core boundary does not require mandatory hardware keys by de
 
 Commit granularity should follow user intent, not internal object count.
 
-These operations must be coalesced into one commit:
+Coalesce these operations into one commit when they fit in one batch in a single vault.
 
 - batch delete
 - batch move
@@ -521,19 +544,7 @@ It must show:
 - affected object count
 - change summary
 
-Details should show field-level unified-diff-style changes:
-
-```text
-Title:
--   null
-+   example.com
-
-Username:
--   old@example.com
-+   new@example.com
-```
-
-This is a unified diff structure, not a code view. The UI should parse fields and values so regular users can understand it.
+Use `describe_commit` to show actions, revision availability and changed field names. For example, display “Login updated · title, password” or “Revision unavailable”. `compare_entry_revisions` also returns names only. A client offering a value preview must load it separately on explicit request and authorization. Clear pending requests and visible values on lock.
 
 Deleted objects should be shown as "deleted password entry / folder", not primarily as a low-level `deleted: true/false` field change.
 
@@ -693,8 +704,8 @@ If a user manages many MDBX vaults, the client must not unlock all vaults, read 
 Clients should:
 
 - batch writes
-- use one transaction for one user-level operation
-- use one commit for one user-level operation
+- use one transaction per atomic batch
+- use one commit per atomic batch
 - refresh UI incrementally after writes
 
 Clients should not:
@@ -773,7 +784,7 @@ Clients may own migration prompts, pre-upgrade backup placement, progress, and r
 
 Use `inspect_migration_path` or the UniFFI `inspect_vault_migration` function for a read-only migration plan. When upgrade is required, create the exact pre-migration archive with `BackupService::create_portable_copy_path` or UniFFI `create_portable_backup`. After backup publication and consent, call `upgrade_path` or UniFFI `upgrade_vault`; both delegate to the same storage-core transactional migrator. `VaultConnection::open` remains an automatic-upgrade compatibility path for simple callers.
 
-The read-only backup contains ciphertext and configured unlock methods without decrypting records, so it does not require user credentials. It preserves the source format generation and includes committed WAL pages. Clients must not call automatic open before this step when the retained artifact must remain MDBX1.
+The read-only backup contains ciphertext and configured unlock methods without decrypting records, so it does not require user credentials. It preserves the source format generation and includes committed WAL pages. Inventory and copy external blobs separately, then verify references and content. Clients must not call automatic open before this step when the retained artifact must remain MDBX1.
 
 ### 7.2 Stable IDs
 

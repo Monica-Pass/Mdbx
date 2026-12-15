@@ -1,21 +1,6 @@
-# Android 接入 MDBX2 实施文档
+# Android 接入 MDBX3 Runtime 与 MDBX-2 存储
 
-本文档面向 **Android 客户端实现方**。目标是让你在不阅读 Rust 源码的前提下，
-通过 `mdbx-ffi` 把 MDBX2 引擎接入 Android 应用。
-
-配套文档：
-
-- `docs/android/README.zh-CN.md`：Monica for Android 当前的 MDBX 1.0 接入现状
-  （纯 Kotlin `MdbxVaultStore`，尚未使用 FFI）。
-- `crates/mdbx-ffi/README.zh-CN.md`：跨语言边界的权威定义。本文档与其冲突时，
-  以 FFI README 为准。
-- `CLIENT_INTEGRATION_GUIDE.zh-CN.md`：与语言无关的客户端接入契约。
-- `docs/09-mdbx2-compatibility.zh-CN.md`：MDBX1 / MDBX2 兼容性规则。
-
-本文档中所有方法名、结构体字段、常量数值均取自当前仓库代码。**如果本文档没有
-列出某个能力，就说明它当前不通过 FFI 暴露**，请阅读第 12 节。
-
----
+维护 Monica 时先读[版本差异、调用路径和可编译 Kotlin 示例](README.zh-CN.md)。本文按上游 [UniFFI 源码](../../crates/mdbx-ffi/src/)说明接口。签名片段用于查阅，省略号表示省略参数。以目标版本生成的 Kotlin 声明为准。新增接口的集成需要对应源码、绑定、原生产物及应用验收。
 
 ## 1. 先理解三件事
 
@@ -25,22 +10,15 @@ vault 是一个 SQLite 文件，但客户端 **不得** 把它当 SQLite 用。�
 经过 FFI。引擎负责：加密、提交图（commit DAG）、冲突、墓碑与因果确认、
 key epoch、Tiga 安全策略、格式迁移。这些不变量无法在 Kotlin 侧重建。
 
-### 1.2 `mdbx-ffi` 是 Core profile
+### 1.2 查询实际构建
 
-`crates/mdbx-ffi/Cargo.toml` 中：
-
-```toml
-mdbx-storage = { path = "../mdbx-storage", default-features = false, features = ["core"] }
-```
-
-因此 Android 侧 **没有**：KDBX 导入导出、派生搜索索引、文件系统 blob store、
-基准测试。不要在 Android 需求里规划这些能力。
+[本仓库 FFI](../../crates/mdbx-ffi/Cargo.toml) 关闭 storage 默认 feature，显式启用 `core` 和 `filesystem-blob-store`。按目标产物查询编译能力。Android 的原生 KDBX 编辑有自己的读写和修订保护流程，MDBX 的格式转换 Adapter 只覆盖其定义的投影。
 
 ### 1.3 打开 vault 会自动升级格式
 
 `VaultConnection::open` 内部先做 preflight，再执行 `upgrade_to_latest`。
 也就是说，**只要调用 `open_vault`，MDBX1 vault 就会被就地升级为 MDBX2**，
-升级后 `min_writer_version = MDBX-2`，旧版 MDBX1 客户端再也不能写入该文件。
+升级后 `min_writer_version = MDBX-2`，旧版 MDBX1 客户端必须停止写入该文件。旧程序可能缺少该检查，应用需避免把升级后的文件交回旧写入器。
 
 这是一条 **单向边界**。如果你的产品需要"用户确认后再升级"，必须走第 4 节的
 受控迁移流程，而不是直接调用 `open_vault`。
@@ -79,29 +57,7 @@ src/main/jniLibs/
   x86_64/libmdbx_ffi.so
 ```
 
-`x86_64` 仅用于模拟器，可在 release 变体中排除。
-
-### 2.1.1 发布资产打包（不重新构建）
-
-发布前使用仓库中的打包脚本从已有的 `target/android-jniLibs` 读取库文件，
-不会重新运行 Cargo 或重新编译：
-
-```powershell
-pwsh -File scripts/package-mdbx2-android-release.ps1
-```
-
-脚本会在 `target/release-assets/` 生成固定命名的发布资产：
-
-```text
-libmdbx_ffi_arm64-v8a.so
-libmdbx_ffi_armeabi-v7a.so
-libmdbx_ffi_x86_x64.so
-mdbx2-android-release.zip
-```
-
-其中 `x86_x64` 是对外资产的历史命名，压缩包内部仍保持 Android 标准的
-`x86_64/` ABI 目录和 `libmdbx_ffi.so` 文件名。脚本只会覆盖上述发布资产，
-不会修改 `jniLibs` 中供 Android/Gradle 使用的规范文件。
+以上为开发构建。发行构建使用 [MDBX3 构建脚本](../../scripts/build-mdbx3-android.ps1)和[分 ABI 打包脚本](../../scripts/package-mdbx3-android-abi-splits.ps1)。按目标设备验证 APK 内 `lib/<abi>/libmdbx_ffi.so`，包括受支持的 x86_64 设备。旧 MDBX2 发布资产名仅用于旧版本。
 
 ### 2.2 生成 Kotlin 绑定
 
@@ -133,7 +89,7 @@ uniffi-bindgen generate \
 
 ```kotlin
 dependencies {
-    implementation("net.java.dev.jna:jna:5.14.0@aar")
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
 }
 ```
 
@@ -169,7 +125,7 @@ val manifest = mdbxBuildCapabilityManifest()
 | --- | --- |
 | `profile` | 构建 profile |
 | `engineVersion` | 引擎版本 |
-| `storageProfile` | 存储 profile（Android 上为 core） |
+| `storageProfile` | 存储 profile（按实际构建读取） |
 | `enabledStorageCapabilityIds` | 已启用存储能力 ID |
 | `disabledOptionalStorageCapabilityIds` | 已关闭的可选存储能力 ID |
 | `syncProfile` | 同步 profile |
@@ -177,14 +133,7 @@ val manifest = mdbxBuildCapabilityManifest()
 | `enabledSyncCapabilityIds` | 已启用同步能力 ID |
 | `disabledOptionalSyncCapabilityIds` | 已关闭的可选同步能力 ID |
 
-UI 应该按 manifest 决定功能可见性，**不要硬编码功能开关**。18 项强制存储能力
-（`mdbx.storage.*`）在任何合法构建中都会出现，包括
-`authenticated-encryption`、`bounded-sync-state`、`collection-profiles`、
-`commit-history`、`conflicts`、`external-blob-*`、`generic-metadata`、
-`generic-objects`、`key-epochs`、`mdbx1-compatibility`、`payload-migrations`、
-`recovery`、`snapshots`、`synchronization`、`tiga-policy`。
-
----
+`mdbxRuntimeManifest()` 提供运行库、格式及 ABI 身份。构建清单只描述已编译模块。显示操作前还需核对绑定、目标库关键扩展、Adapter、产品策略、当前授权及对端能力。
 
 ## 4. 迁移编排（最关键的一节）
 
@@ -213,12 +162,12 @@ fun upgradeVault(path: String): MdbxMigrationInfo
 `inspectVaultMigration` 以 **只读** 方式打开文件，不需要口令，不会修改任何字节。
 当检测到需要升级时，它还会执行迁移前完整性校验。
 
-### 4.2 强制流程
+### 4.2 用户确认后升级的流程
 
 ```text
 inspectVaultMigration(path)
         │
-        ├── initialized == false ──────────────► 引导创建新 vault
+        ├── initialized == false ──────────────► 停止打开，保留原文件，另选新路径创建
         │
         ├── unknownCriticalExtensions == true ─► 拒绝打开，提示升级 App
         │
@@ -227,7 +176,7 @@ inspectVaultMigration(path)
         └── requiresUpgrade == true
                 │
                 ├─► 向用户展示：当前版本 → 目标版本，并明确告知
-                │   "升级后旧版本客户端将无法再写入此 vault"
+                │   "升级后请使用支持新格式的客户端写入此 vault"
                 │
                 ├─► 用户确认后：createPortableBackup(path, backupPath)
                 │
@@ -236,9 +185,7 @@ inspectVaultMigration(path)
                 └─► openVault(path, password, deviceId)
 ```
 
-**不要** 在未取得用户同意的情况下直接调用 `openVault` 升级已有的 MDBX1 vault。
-一旦 `minWriterVersion` 变成 `MDBX-2`，用户在其他设备上的旧版 App 会立即变成
-只读，这是不可逆的产品级影响。
+确认前只执行检查。`openVault` 先打开数据库，再验证口令，认证失败也可能已经完成格式迁移。未知格式、超前 schema 或关键扩展应停止写入。旧客户端能否读取还取决于其扩展和加密能力。
 
 ### 4.3 `createPortableBackup` 为什么必须用它
 
@@ -256,10 +203,7 @@ inspectVaultMigration(path)
 
 vault 运行时是 WAL 模式（`journal_mode=WAL; secure_delete=ON`）。因此
 **只复制主 `.mdbx` 文件是错误的**，会丢失 WAL 中尚未 checkpoint 的数据。
-任何"导出/上传/分享 vault"的入口都必须走 `createPortableBackup`
-或 vault 实例上的 `createBackup(destination)`。
-
----
+使用 `createPortableBackup` 或已打开实例的 `createBackup(destination)` 生成数据库副本。外部 Blob 要另行清点、传输和验证。恢复演练应在新位置重开并读取代表性附件。
 
 ## 5. 创建、打开与解锁
 
@@ -281,7 +225,7 @@ fun openVaultWithPasswordSecurityKey(path: String, password: String, keyMaterial
 
 `deviceId` 参与提交署名、设备头（device head）与墓碑确认证明。它必须：
 
-- 在同一设备上跨进程、跨重装保持稳定（存入应用私有存储或 keystore）；
+- 在同一设备上同一安装内跨进程保持稳定。重装后无法恢复身份时登记新设备；
 - 在不同设备上唯一；
 - **绝不** 使用会变化的值（如每次启动生成的 UUID）。
 
@@ -290,12 +234,7 @@ fun openVaultWithPasswordSecurityKey(path: String, password: String, keyMaterial
 
 ### 5.3 vault 句柄
 
-`MdbxVault` 是一个 UniFFI object，内部持有 `Mutex<VaultConnection>`。它是
-线程安全的，但所有调用会在互斥锁上串行化。因此：
-
-- **一个 vault 文件对应一个 `MdbxVault` 实例**，在应用内单例持有；
-- 所有 FFI 调用放在 IO 调度器上，**绝不在主线程调用**；
-- 不要为并发而创建多个实例去打开同一个文件。
+`MdbxVault` 持有原生 `VaultRuntime`。会话层按库管理生命周期和写入顺序，在 IO 调度器上调用。独立持有的句柄用 `use` 或 `finally` 关闭，借用的句柄由提供者关闭。锁定时立即撤销应用侧授权并清空展示状态，避免后台回调恢复已过期的结果。
 
 `vault.info()` 返回 `VaultInfo { vaultId, deviceId }`。
 
@@ -311,27 +250,13 @@ vault 必须放在应用私有目录（`context.filesDir` 或 `context.noBackupF
 
 ## 6. 保留 working copy 与远端同步模型
 
-`docs/android/README.zh-CN.md` 记录的现有模型 **必须保留**：
-
-1. 从远端（WebDAV / OneDrive / 本地文件）下载或创建 working copy；
-2. 所有写入只作用于 working copy；
-3. 每个 vault 一把锁，禁止并发写入同一文件；
-4. 提交或回滚是原子的；
-5. 提交后 checkpoint；
-6. 按 `sourceType` 回刷到远端；
-7. 更新 `lastSyncStatus` / `lastSyncError`。
-
-接入 FFI 后唯一的变化是：**working copy 上的读写从 Kotlin SQL 换成 FFI 调用**。
-回刷到远端时上传的应当是 `createBackup` 产出的可移植副本，而不是 WAL 状态下的
-主文件。
-
----
+以私有工作副本处理 SAF 或远端来源。按库串行安排变更和发布，保存基线修订、操作回执和待发布状态。发布前核对外部来源是否已变化，变化时进入合并或冲突流程。本地提交成功后若上传失败，保留工作副本并显示待同步。重试时根据回执继续发布。详见[应用调用路径](README.zh-CN.md)。
 
 ## 7. 读取：一律走有界接口
 
 ### 7.1 分页契约
 
-所有 summary 列表接口都是 keyset 分页：
+分页接口使用各自的不透明 cursor：
 
 ```kotlin
 fun listObjectSummaries(
@@ -353,7 +278,7 @@ data class MdbxObjectSummaryPage(
 对象元数据 summary 均为 200；提交历史为 100）。超出范围会返回错误，
 不会被静默截断。`nextCursor` 为 `null` 表示已到末页。
 
-### 7.2 summary 不含明文
+### 7.2 摘要含标题，省去业务正文
 
 `MdbxObjectSummary` 只包含展示元数据，**不包含 payload**：
 
@@ -371,7 +296,7 @@ data class MdbxObjectSummary(
 ```
 
 列表页、搜索结果页、导航页 **只能用 summary**。这既是性能要求，也是安全要求：
-列表渲染不应触发解密与 Tiga 授权。
+标题仍可能敏感，锁定时同步隐藏。
 
 ### 7.3 常用读取接口
 
@@ -553,16 +478,16 @@ fun resolveTigaPolicy(scope: MdbxTigaScope): MdbxResolvedTigaPolicy
 ### 8.6 安全档位与会话
 
 ```kotlin
-fun setTigaProfile(mode: MdbxTigaMode, weakeningReason: String?, exceptionExpiresAtUnixSecs: Long?, device: MdbxDeviceContext)
+fun setTigaProfile(mode: MdbxTigaMode, weakeningReason: String?, exceptionExpiresAtUnixSecs: Long?, device: MdbxDeviceContext): MdbxResolvedTigaPolicy
 fun activeSessionInfo(): MdbxSessionInfo?
-fun listUnlockMethods(): List<...>
-fun assessTigaUnlockPolicy(): ...
-fun listSecurityAuditEvents(limit: UInt): List<...>
+fun listUnlockMethods(): List<MdbxUnlockMethod>
+fun assessTigaUnlockPolicy(): MdbxTigaUnlockAssessment
+fun listSecurityAuditEvents(limit: UInt): List<MdbxSecurityAuditEvent>
 fun listSecurityAuditEventsV2(limit: UInt): List<MdbxSecurityAuditEventV2>
 fun rotateKeyEpoch(device: MdbxDeviceContext): MdbxKeyEpochRotationResult
 ```
 
-`MdbxTigaMode` 为 `SKY` / `MULTI` / `POWER`（安全强度递增）。
+Monica 提供的选项为 `SKY` / `MULTI` / `POWER`（安全强度递增）。
 **从高档位降到低档位时，`weakeningReason` 必须非空**，否则调用失败。UI 必须
 让用户输入或选择一个明确理由，不要用占位字符串糊弄。
 
@@ -570,13 +495,13 @@ fun rotateKeyEpoch(device: MdbxDeviceContext): MdbxKeyEpochRotationResult
 可用于在设置页展示当前会话状态。
 
 解锁方式管理：`setupLocalSecurityKeyUnlock`（及
-`_withDeviceContext`）、`setupPasswordSecurityKeyUnlock`、
-`removeUnlockMethod`、`resetMasterPassword`（及 `_withTigaMode`、
-`_withTigaModeAndDeviceContext`）。
+`setupLocalSecurityKeyUnlockWithDeviceContext`）、`setupPasswordSecurityKeyUnlock`、
+`removeUnlockMethod`、`resetMasterPassword`（及 `resetMasterPasswordWithTigaMode`、
+`resetMasterPasswordWithTigaModeAndDeviceContext`）。
 
 ---
 
-## 9. 写入：一次用户操作 = 一个提交
+## 9. 写入：单批原子提交与多批分组
 
 ### 9.1 批量写入接口
 
@@ -588,7 +513,7 @@ fun executeWriteOperation(
 ): MdbxWriteOperationResult
 ```
 
-另有 7 个变体：`executeWriteOperationWithLimits`、
+以下 7 个变体支持限额、分支或附件：`executeWriteOperationWithLimits`、
 `executeWriteOperationOnBranch`、`executeWriteOperationOnBranchWithLimits`，
 以及 4 个 `executeCompositeWriteOperation*`（额外接收
 `attachmentCommands: List<MdbxAttachmentBatchCommand>`，用于"对象改动 + 附件改动"
@@ -596,10 +521,15 @@ fun executeWriteOperation(
 
 ### 9.2 命令类型
 
-`MdbxWriteCommand` 是一个 sealed class，共 14 种：
+`MdbxWriteCommand` 是一个 sealed class，以下列出常用命令：
 
 ```text
 CreateProject(projectId, title)
+CreateProjectWithParent(projectId, title, parentProjectId)
+RenameProject(projectId, title)
+MoveProject(projectId, parentProjectId)
+DeleteProject(projectId)
+RestoreProject(projectId, parentProjectId)
 CreateEntry(entryId, projectId, entryType, title, payloadJson)
 UpdateEntry(entryId, projectId, entryType, title, payloadJson)
 DeleteEntry(entryId, projectId)
@@ -615,9 +545,7 @@ AssignObjectLabel(assignmentId, objectId, labelId)
 RemoveObjectLabelAssignment(assignmentId)
 ```
 
-`entryType` 合法取值：`login`、`note`、`totp`、`card`、`identity`、`passkey`、
-`ssh-key`、`api-token`、`document-ref`。传入其他值会返回
-`InvalidEntryType`。
+旧单条 entry 接口与通用写命令支持的类型范围不同。通用写命令还支持命名空间对象类型。核对 [FFI 测试](../../crates/mdbx-ffi/tests/ffi_smoke.rs)中的 `bounded_write_operation_accepts_namespaced_object_types`。
 
 ### 9.3 为什么必须批量
 
@@ -629,7 +557,7 @@ RemoveObjectLabelAssignment(assignmentId)
 正确做法是把 50 条 `MoveEntry` 放进一个 `executeWriteOperation`，
 得到 **一个** 提交。
 
-单条便捷方法仅适用于真正的单条用户操作。
+跨批时，上游 `execute_grouped_write_operation` 使用同一组 UUID 和逐批固定的序号。每批独立提交。应用绑定差异见[接入对照](README.zh-CN.md)。
 
 ### 9.4 幂等重试
 
@@ -646,13 +574,13 @@ data class MdbxWriteOperationResult(
 ```
 
 `operationId` 是幂等键。如果一次写入因进程被杀、设备断电等原因结果未知，
-**用完全相同的 `operationId` 和 `commands` 重试**：
+**在原库、原分支使用完全相同的 `operationId`、`operationKind`、命令内容和顺序重试**：
 
 - 若上次实际已提交，返回 `alreadyCommitted = true` 和原来的 `commitId`，
   不会产生重复数据；
 - 若上次未提交，正常执行。
 
-`operationId` 应由客户端生成（UUID）并 **在重试前持久化**，否则幂等性无效。
+`operationId` 应由客户端生成（UUID）并 **在首次提交前记录**，否则幂等性无效。
 `operationKind` 是一个描述性字符串（如 `"move-entries"`），用于审计与历史展示。
 
 ### 9.5 写入限额
@@ -677,8 +605,7 @@ data class MdbxWriteOperationLimits(
 | `maxPayloadBytes` | 8 MiB | 64 MiB |
 | `maxIntentBytes` | 16 MiB | 128 MiB |
 
-超过默认值时，客户端应 **自行分批**，而不是无脑调高上限。确需调高时用
-`executeWriteOperationWithLimits`，且不得超过硬上限。
+超过默认值时，先评估设备资源和原子性要求。可用 `executeWriteOperationWithLimits` 在硬上限内显式指定限额。只有允许部分成功时才拆批。要求整体原子且超过硬上限时，在首次写入前拒绝操作。
 
 ### 9.6 分支写入
 
@@ -780,9 +707,9 @@ data class MdbxAttachmentCreateRequest(
 ### 11.1 冲突
 
 ```kotlin
-fun listUnresolvedConflictSummaries(objectType: String?, pageSize: UInt, cursor: String?): ...
+fun listUnresolvedConflictSummaries(objectType: String?, pageSize: UInt, cursor: String?): MdbxConflictSummaryPage
 fun listUnresolvedConflicts(): List<MdbxConflictRecord>
-fun resolveConflict(conflictId: String, choice: MdbxConflictChoice): ...
+fun resolveConflict(conflictId: String, choice: MdbxConflictChoice): MdbxConflictRecord
 ```
 
 注意 `listUnresolvedConflicts()` **不接收分页参数**，会一次性返回全部未解决冲突。
@@ -807,7 +734,7 @@ UI 要求：`conflictingFields` 应逐字段展示给用户，不要只给"保�
 
 ### 11.2 快照
 
-FFI 暴露的是 **摘要与自动快照生命周期**：
+摘要与自动快照生命周期的入口如下：
 
 ```kotlin
 fun listSnapshotSummaries(pageSize: UInt, cursor: String?): MdbxSnapshotSummaryPage
@@ -823,7 +750,7 @@ fun pruneAutomaticSnapshots(planToken: String, keepLatest: UInt, device: MdbxDev
 修剪是 **两阶段** 的：先 `planAutomaticSnapshotPrune` 拿到 `planToken` 并展示
 将被删除的内容，用户确认后再 `pruneAutomaticSnapshots`。不要跳过 plan 阶段。
 
-**手动快照的创建与恢复不在 FFI 中**，见第 12 节。
+手动快照使用 `createManualSnapshot(displayName, device)`、`listManagedSnapshots(pageSize, cursor)`、`getSnapshotStructurePreview(snapshotId)` 和 `restoreSnapshot(snapshotId, device)`。预览后重新核对目标，确认后再恢复。重读列表、引用和附件。
 
 ### 11.3 完整性根
 
@@ -875,38 +802,19 @@ fun findPermanentPurgeReceiptByTarget(targetObjectType: String, targetObjectId: 
 
 ---
 
-## 12. 当前 **不** 通过 FFI 暴露的能力
+## 12. 同步、维护与历史
 
-这是本文档最需要被认真对待的一节。以下能力在当前构建中 **没有** 对应的
-FFI 方法：
-
-| 能力 | 状态 |
+| 任务 | 入口与处理 |
 | --- | --- |
-| **同步 bundle 的构建与应用** | **未暴露**。FFI 中不存在 `build_bundle` / `apply_bundle` / 任何 bundle 导出接口 |
-| 手动快照的创建、校验、导出、恢复 | 未暴露（仅有自动快照生命周期与摘要） |
-| project 的更新与删除流程 | 未暴露 |
-| 嵌套文件夹专用操作 | 未暴露 |
-| tag | 未暴露 |
-| 外部 Blob Provider 的传输与维护 | 未暴露 |
-| diagnostics / maintenance 完整面 | 未暴露 |
-| KDBX 导入导出 | Core profile 中不存在 |
-| 派生搜索索引 | Core profile 中不存在 |
-| 文件系统 blob store | Core profile 中不存在 |
+| 文件式同步包 | `exportManualSyncBundle(destination)` → 对端 `applyManualSyncBundle(source)`。传输负责交付，接收端检查 apply 结果和未决冲突 |
+| 增量同步 | `createIncrementalSyncBootstrap` 建立初始副本和 checkpoint。`exportIncrementalSyncSegment(destination, base, resume, pageSize)` 生成分段。接收端 `inspectIncrementalSyncSegment` 后，以本地保存的 `expectedBase` 和 `expectedResume` 调用 `applyIncrementalSyncSegment`。持久应用成功后保存返回的 `result` 和 `nextResume` |
+| 外部内容 | `listExternalBlobReferences`、`hasExternalBlob`、`readExternalBlobChunk`、`writeExternalBlobChunk`。使用[分块与续传契约](../adr/0046-resumable-encrypted-blob-transfer.md)管理租约、偏移、完整性与完成状态 |
+| 诊断与维护 | `diagnosticsSummary`、`healthCheck`。修复先 `planHealthRepair()`，确认后 `applyHealthRepair(planToken, operationId, decisions)`。过期计划重新生成并展示 |
+| 历史 | [上游历史接口](../../crates/mdbx-ffi/src/history_action_facade.rs)提供分组、详情、对象版本和恢复。按[应用绑定对照](README.zh-CN.md)确定可用功能 |
 
-FFI 中确实存在的同步能力只有三类 **会话对象**，用于点对点线路协商：
-`MdbxSyncWireSession`、`MdbxBlobSyncSession`、`MdbxIntegrityRootSyncSession`，
-由顶层函数 `createSyncWireSession(sessionId, maxPayloadBytes)`、
-`createBlobSyncSession(deviceId)`、
-`createIntegrityRootSyncSession(deviceId, checkpoint)` 创建，
-方法覆盖 hello / hello-ack 编解码、blob manifest 分页、blob 分块传输与恢复。
-**它们不能替代 bundle 级别的同步逻辑。**
+### 12.1 客户端与核心的职责
 
-### 12.1 直接后果
-
-Android 当前基于 `MdbxVaultStore` 的 **bundle 同步逻辑无法在本阶段迁移到 FFI**。
-迁移范围必须限定为：创建、打开、解锁、读取、写入、附件、冲突、
-快照摘要、安全策略。bundle 同步暂时留在 Kotlin，或等待引擎侧新增
-对应责任块后再迁移。
+客户端负责文件提供方、对端选择、交互确认和断点保存。旧 `project_tags` 与通用对象 Label 的对象范围和 API 不同。缺少业务所需方法时先核对 command 枚举及目标绑定，再为缺失的操作扩展 facade。
 
 ### 12.2 绝对禁止的绕过方式
 
@@ -949,41 +857,12 @@ storage core 独占拥有。
 
 ---
 
-## 13. 分阶段迁移计划
+## 13. 分阶段接入
 
-建议按以下顺序推进，每一阶段独立可发布、可回滚：
-
-**阶段 0 — 打通构建**
-构建 `mdbx-ffi` 三 ABI，生成 Kotlin 绑定，在一个 debug 变体里成功调用
-`mdbxBuildCapabilityManifest()`。不接入任何业务。
-
-**阶段 1 — 只读影子模式**
-用 FFI 打开一份 working copy 的 **副本**，用 summary 接口读取集合与对象，
-与现有 `MdbxVaultStore` 的读取结果做比对，记录差异。不改变现有写入路径。
-
-**阶段 2 — 迁移编排**
-接入 `inspectVaultMigration` → `createPortableBackup` → `upgradeVault`
-的用户确认流程，替换现有的隐式升级行为。
-
-**阶段 3 — 读取路径切换**
-列表、详情元数据全面切到 summary + 分页接口。揭示明文切到
-`revealObjectWithDeviceContext*`，并接入 Tiga 判定 UI。
-
-**阶段 4 — 写入路径切换**
-所有写入切到 `executeWriteOperation*`，实现 `operationId` 持久化与幂等重试。
-批量操作合并为单提交。
-
-**阶段 5 — 附件与冲突**
-附件走 FFI 并落实内存限额；冲突页接入逐字段展示。
-
-**阶段 6 — 安全策略驱动 UI**
-超时、锁定、剪贴板、截屏保护全部由 `resolveTigaPolicy` 驱动，
-移除 Kotlin 侧硬编码。
-
-**阶段 7 — 同步**
-等待引擎侧暴露 bundle 构建与应用后再迁移。在此之前保留现有 Kotlin 实现。
-
----
+1. 加载目标 ABI，记录两份 manifest，确认旧库预检和备份行为。
+2. 先接入摘要分页和授权详情，验证锁定、换库和退出后台。
+3. 接入单批与组合写入，验证重复请求、并发修改、部分发布失败和进程恢复。
+4. 接入历史、同步、快照与附件，逐项验证恢复后的内容。对照[应用测试入口](README.zh-CN.md)记录每个变体的结果。
 
 ## 14. 验收清单
 
@@ -991,14 +870,14 @@ storage core 独占拥有。
 
 **构建**
 
-- [ ] 三个 ABI 的 `libmdbx_ffi.so` 均已产出并放入正确的 jniLibs 目录
+- [ ] 各目标 ABI 的 `libmdbx_ffi.so` 均已产出并放入正确的 jniLibs 目录
 - [ ] Kotlin 绑定由 `uniffi-bindgen` 生成，未手工修改
 - [ ] CI 校验绑定与引擎版本一致
 
 **生命周期**
 
-- [ ] `deviceId` 跨进程、跨重装稳定
-- [ ] 同一 vault 文件全局只有一个 `MdbxVault` 实例
+- [ ] `deviceId` 在同一安装内跨进程稳定
+- [ ] 同一库的会话、写入和关闭由会话层统一管理
 - [ ] 所有 FFI 调用不在主线程
 - [ ] vault 存放在应用私有目录
 
@@ -1007,12 +886,11 @@ storage core 独占拥有。
 - [ ] 需要升级时先展示确认对话框，明确说明单向性
 - [ ] 升级前调用 `createPortableBackup`
 - [ ] `unknownCriticalExtensions == true` 时拒绝打开并提示升级 App
-- [ ] 任何导出 / 上传都走 `createPortableBackup` 或 `createBackup`，
-      不直接复制主文件
+- [ ] 数据库副本使用备份 API，单独验证外部 Blob 可恢复
 
 **读取**
 
-- [ ] 列表页只用 summary，不触发解密
+- [ ] 列表页使用 summary，锁定时清空展示内容
 - [ ] `pageSize` 在 1–200 之间（提交历史 1–100）
 - [ ] 正确处理 `nextCursor == null` 的末页语义
 - [ ] 未使用 `listObjects` / `listEntries` 等 MDBX1 兼容全量接口
@@ -1021,18 +899,18 @@ storage core 独占拥有。
 
 - [ ] `MdbxDeviceContext` 如实反映设备能力，无虚报
 - [ ] 五种 `MdbxAuthorizationOutcome` 均有对应 UI 分支
-- [ ] 11 种 `MdbxAuthorizationReason` 均有可操作文案
+- [ ] 绑定内的 `MdbxAuthorizationReason` 均有可操作文案
 - [ ] 超时、剪贴板 TTL、截屏保护均来自 `resolveTigaPolicy`
 - [ ] 降低安全档位时强制用户提供 `weakeningReason`
 - [ ] `persistentPlaintextCacheAllowed == false` 时不落任何明文缓存
 
 **写入**
 
-- [ ] 一次用户操作产生一个提交
+- [ ] 单批一次提交，多批按组展示并逐批确认回执
 - [ ] `operationId` 在发起前持久化，支持幂等重试
 - [ ] 正确处理 `alreadyCommitted == true`
 - [ ] 超过默认限额时自行分批，未擅自调高上限
-- [ ] `entryType` 仅使用九种合法取值
+- [ ] 按接口核对兼容类型和命名空间类型
 
 **附件**
 
@@ -1057,14 +935,14 @@ storage core 独占拥有。
 
 ## 15. 错误处理
 
-`MdbxFfiError` 在 Kotlin 侧是一个异常层级，变体：
+`MdbxFfiError` 对应 Kotlin 的 `MdbxFfiException`，常见变体：
 
 | 变体 | 含义与处理 |
 | --- | --- |
-| `Storage(message)` | 存储层错误，包含资源限额、完整性、IO 等，按 message 分类展示 |
-| `Serialization(message)` | payload JSON 序列化失败，属于客户端 bug |
+| `Storage(message)` | 存储层错误，包含资源限额、完整性、IO 等，根据操作阶段给出提示，避免依赖消息文本作自动决策 |
+| `Serialization(message)` | payload JSON 序列化失败，保留原始数据并检查输入与版本 |
 | `SyncProtocol(message)` | 同步协议错误 |
-| `InvalidEntryType(entryType)` | 条目类型非法，属于客户端 bug |
+| `InvalidEntryType(entryType)` | 条目类型非法，保留原始数据并检查输入与版本 |
 | `InvalidObjectTypeId(objectTypeId)` | 对象类型 ID 非法 |
 | `InvalidRelationKind(relationKind)` | 关系类型非法 |
 | `InvalidCollectionTypeId(collectionTypeId)` | 集合类型 ID 非法 |
@@ -1074,9 +952,7 @@ storage core 独占拥有。
 | `InvalidConflictObjectType(objectType)` | 冲突对象类型非法 |
 | `LockPoisoned` | 内部互斥锁中毒，说明此前有调用 panic；应重启 vault 句柄 |
 
-`Invalid*` 系列全部是 **客户端参数错误**，应在开发期通过类型约束消灭，
-不应在生产环境出现。`LockPoisoned` 表示引擎处于不可信状态，
-必须关闭并重新打开 vault。
+遇到 `Invalid*` 时核对参数、来源数据和 Adapter 支持的类型。保留未知数据，避免用默认类型重写。`LockPoisoned` 时停止使用当前句柄，经会话层重新打开，先核对未确认操作的回执。
 
 ---
 
@@ -1084,9 +960,9 @@ storage core 独占拥有。
 
 - 所有时间字符串为 **ISO-8601 UTC**（如 `2026-07-26T10:30:00Z`）。
   以 `_unix_secs` 结尾的字段是 Unix 秒。
-- 所有 ID 由客户端生成并保持稳定：`projectId`、`entryId`、`objectId`、
+- 批量写入命令中由客户端提供的 ID 保持稳定，包括`projectId`、`entryId`、`objectId`、
   `attachmentId`、`relationId`、`labelId`、`assignmentId`、`operationId`。
-  **ID 一旦写入就不得变更**，重命名操作只改 `title`，不改 ID。
+  单条创建接口返回的 ID 以回执为准。**ID 一旦写入就不得变更**，重命名操作只改 `title`，不改 ID。
 - `commitId`、`conflictId`、`snapshotId`、`epochId` 由引擎生成，
   客户端只读。
 
@@ -1102,7 +978,7 @@ fun listExtensionProfiles(): List<MdbxExtensionProfile>
 fun unregisterExtensionProfile(extensionId: String): MdbxExtensionProfile?
 fun setExtensionCapabilities(capabilityIds: List<String>)
 fun getCollectionProfile(collectionId: String): MdbxCollectionProfile?
-fun setCollectionProfile(collectionId: String, collectionTypeId: String, payload: ByteArray, payloadSchemaVersion: UInt, allowedObjectTypeIds: List<String>, requiredCapabilityIds: List<String>): ...
+fun setCollectionProfile(collectionId: String, collectionTypeId: String, payload: ByteArray, payloadSchemaVersion: UInt, allowedObjectTypeIds: List<String>, requiredCapabilityIds: List<String>): MdbxCollectionProfile
 fun createPayloadMigrationPlan(
     collectionId: String,
     objectTypeId: String,
@@ -1111,13 +987,13 @@ fun createPayloadMigrationPlan(
     maxItems: UInt,
     branchId: String?,
 ): MdbxPayloadMigrationPlan
-fun createPayloadMigrationPlanWithDeviceContext(..., device: MdbxDeviceContext): MdbxPayloadMigrationPlan
+fun createPayloadMigrationPlanWithDeviceContext(collectionId: String, objectTypeId: String, sourceSchemaVersion: UInt, targetSchemaVersion: UInt, maxItems: UInt, branchId: String?, device: MdbxDeviceContext): MdbxPayloadMigrationPlan
 
 fun executePayloadMigration(
     plan: MdbxPayloadMigrationPlan,
     outputs: List<MdbxPayloadMigrationOutput>,
 ): MdbxPayloadMigrationExecution
-fun executePayloadMigrationWithDeviceContext(plan, outputs, device: MdbxDeviceContext): MdbxPayloadMigrationExecution
+fun executePayloadMigrationWithDeviceContext(plan: MdbxPayloadMigrationPlan, outputs: List<MdbxPayloadMigrationOutput>, device: MdbxDeviceContext): MdbxPayloadMigrationExecution
 ```
 
 **重要**：扩展档案是 **进程内状态**，vault 重新打开后为空。如果你的应用依赖
@@ -1127,28 +1003,11 @@ fun executePayloadMigrationWithDeviceContext(plan, outputs, device: MdbxDeviceCo
 `collectionProfile` 与之不同，它是持久化的。
 
 payload 迁移是两阶段的：先 `createPayloadMigrationPlan` 得到计划，
-再 `executePayloadMigration` 执行。带 `_withDeviceContext` 的变体会走
+再 `executePayloadMigration` 执行。带 `WithDeviceContext` 的变体允许传入真实设备上下文。迁移执行时核对
 `MIGRATE_PAYLOAD` 的 Tiga 授权。
 
 ---
 
-## 18. 提问与反馈
+## 18. 升级验证
 
-实现过程中如果发现：
-
-- 本文档描述的方法在生成的绑定中不存在；
-- 某个业务必需的能力属于第 12 节的"未暴露"清单；
-- 某个限额在真实设备上不合理；
-
-请提出，由引擎侧新增对应责任块解决，**不要在客户端绕过 FFI 自行实现**。
-
-引擎侧对 `master` 的每次改动都会在 GitHub Actions 上执行八项门禁
-（`.github/workflows/ci.yml`）：格式、空白、`clippy -D warnings`、workspace
-测试、storage core profile 测试，以及三项构建检查。其中
-`cargo check -p mdbx-ffi --no-default-features` 专门保证 FFI 导出面在裁剪
-构建下不被破坏。
-
-这对你的意义是：**本文档引用的方法签名一旦在引擎侧被改动，CI 会先失败。**
-所以你可以把某个已发布 tag 的绑定当作稳定契约；如果升级引擎版本后绑定
-出现不兼容变化，那一定是引擎侧的显式决定，而不是意外漂移，届时会同步更新
-本文档。
+[上游 CI](../../.github/workflows/ci.yml) 检查源码与冻结的 MDBX2 ABI 基线。应用还要编译生成绑定，并在选定 ABI 上验证真实加载、下游扩展及业务调用。报告差异时附两端修订、方法签名、构建选项和合成数据复现步骤。

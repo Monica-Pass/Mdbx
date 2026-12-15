@@ -1,5 +1,7 @@
 # MDBX 存储与同步规范
 
+> 本文保留初代设计及后续补充。旧版术语、产品目标和示意结构按原版本理解。当前升级规则见 [09](09-mdbx2-compatibility.zh-CN.md)，客户端接口见[接入指南](../CLIENT_INTEGRATION_GUIDE.zh-CN.md)。
+
 版本：`MDBX-1-DRAFT`
 
 本文定义 MDBX 的单文件容器策略、内部持久化规则、增量更新行为、同步模型、附件存储行为。

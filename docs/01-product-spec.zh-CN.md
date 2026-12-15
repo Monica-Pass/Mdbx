@@ -1,5 +1,7 @@
 # MDBX 产品规范
 
+> 本文保留初代设计及后续补充。旧版术语、产品目标和示意结构按原版本理解。当前升级规则见 [09](09-mdbx2-compatibility.zh-CN.md)，客户端接口见[接入指南](../CLIENT_INTEGRATION_GUIDE.zh-CN.md)。
+
 版本：`MDBX-1-DRAFT`
 
 本文中的 `MUST`、`MUST NOT`、`SHOULD`、`SHOULD NOT`、`MAY` 按 RFC 2119 语义理解。

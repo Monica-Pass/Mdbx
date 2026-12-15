@@ -8,13 +8,11 @@ MDBX is Monica's local-first advanced encrypted database core. It provides durab
 
 The current format generation is **MDBX2**, stored as `MDBX-2`. MDBX2 automatically and transactionally upgrades `MDBX-1` and `MDBX-1-DRAFT` vaults. See `docs/09-mdbx2-compatibility.md` for the compatibility contract.
 
-MDBX3 Runtime implementation has started with the `3.0.0-alpha.1` pre-release identity. It continues to write `MDBX-2` and preserves the `mdbx_ffi` namespace and Android `libmdbx_ffi.so` filename. The additive `mdbx_runtime_manifest` function reports runtime, schema, and ABI identity without changing existing bindings or the build capability interface.
+This revision identifies MDBX3 Runtime as `3.0.0-alpha.1`. It continues to write `MDBX-2` and preserves the `mdbx_ffi` namespace and Android `libmdbx_ffi.so` filename. The additive `mdbx_runtime_manifest` function reports runtime, schema, and ABI identity without changing existing bindings or the build capability interface.
 
 A single Android ELF shared object cannot run across ARM32, ARM64, and x86_64. MDBX3 release builds therefore produce three ABI-specific thin packages plus a compatibility universal package. F-Droid and direct APK distribution should use per-ABI APK variants so each device installs only one shared object. See `mdbx3-runtime-design/07-android-abi-distribution.zh-CN.md` for the package contract.
 
-For the normative format documents, see `docs/`.
-
-The MDBX rule is **4ever And 4ever**: old vaults must remain readable, compatibility paths must be preserved whenever possible, and data safety comes before convenience.
+**4ever And 4ever, 4ever Monica**. New versions must read and upgrade older vaults and preserve data and recovery material. Verify binding compatibility separately from file migration. Downgrade writes fall outside the upgrade contract.
 
 ## Workspace Layout
 
@@ -33,36 +31,18 @@ The MDBX rule is **4ever And 4ever**: old vaults must remain readable, compatibi
 - crate-local `tests/`
   - Compatibility, crypto-vector, concurrency, and recovery scenarios live beside the crates they validate.
 
-## Documents In This Directory
+## Where to start
 
-- `CLIENT_INTEGRATION_GUIDE.md`
-  - English guide for implementing MDBX support in another client.
-- `CLIENT_INTEGRATION_GUIDE.zh-CN.md`
-  - Chinese guide for implementing MDBX support in another client.
-- `crates/mdbx-ffi/README.md` / `crates/mdbx-ffi/README.zh-CN.md`
-  - UniFFI boundary reference for non-Rust clients.
-- `docs/android/README.md` / `docs/android/README.zh-CN.md`
-  - Current Monica for Android MDBX 1.0 integration structure, working-copy model, Room indexes, and future FFI migration notes.
-
-## Specification Documents
-
-Read the spec set in `docs/` before changing storage behavior:
-
-- `docs/README.md` / `docs/README.zh-CN.md`
-- `docs/01-product-spec.md`
-- `docs/02-storage-sync-spec.md`
-- `docs/03-security-spec.md`
-- `docs/06-sqlite-schema-v1.zh-CN.md`
-- `docs/09-mdbx2-compatibility.md`
-
-The `docs/` directory defines the format and product constraints. The Rust workspace implements those constraints and documents practical integration.
+- **Maintaining Monica Android** — Check [application entry points, binding differences and Kotlin examples](docs/android/README.md) and the [Android build and API reference in Chinese](docs/android/MDBX2_ANDROID_INTEGRATION.zh-CN.md).
+- **Building a client** — Follow the [client guide](CLIENT_INTEGRATION_GUIDE.md) through open, paging, disclosure, write, reopen and recovery. See the [UniFFI reference](crates/mdbx-ffi/README.md) for methods and errors.
+- **Changing the core or upgrading vaults** — Use the [documentation index](docs/README.md), [compatibility contract](docs/09-mdbx2-compatibility.md) and [runtime design](mdbx3-runtime-design/README.md). The original SQL and roadmap provide historical context.
 
 ## Client Support Levels
 
 MDBX support should be labeled honestly:
 
 - **Read-only support**
-  - Open and unlock a vault.
+  - Protect the source from writes. `open_vault` can migrate or maintain a vault. Use `inspect_vault_migration` for preflight and a verified read-only path or an isolated copy for browsing.
   - Display folders, entries, and attachment metadata.
   - Do not write tables, commits, tombstones, snapshots, or conflicts.
 - **Basic read/write support**
@@ -110,8 +90,7 @@ cargo run -p mdbx-cli -- --help
 
 ## Merge Gates
 
-Pushes and pull requests targeting `master` run `.github/workflows/ci.yml` on
-Linux with Rust 1.86.0. All eight gates must pass:
+The [CI workflow](.github/workflows/ci.yml) for `master` runs four jobs on Linux with Rust 1.86.0. The first three cover lint, tests and feature cuts. The fourth builds the `mdbx3-release` library and verifies the [frozen MDBX2 binding baseline](crates/mdbx-ffi/abi/README.md). Check downstream additions and Android device loading in the client.
 
 ```text
 cargo fmt --all -- --check
@@ -158,7 +137,7 @@ Key capabilities currently verified in the Rust storage core:
 - Writable open automatically upgrades MDBX-1 and MDBX-1-DRAFT vaults to MDBX-2; migration is idempotent and unknown critical extensions block writes.
 - Tiga2 expands Sky/Multi/Power into versioned runtime policies for sessions, reveal, clipboard, export, attachments, recovery, device assurance, and audit.
 - Scoped policy changes strengthen by default. Exact exceptions, authorization decisions, and audit events sync across devices, with stricter conflict resolution.
-- MDBX-1 and early MDBX-2 schema 2 vaults upgrade atomically to schema 3. Legacy weak overrides and non-compliant unlock setups enter remediation without locking users out.
+- Writable open runs migrations up to the target schema. This revision uses 17. Read `mdbx_runtime_manifest().current_schema_version` for the installed runtime. Legacy weak overrides and non-compliant unlock setups enter remediation without locking users out.
 - Snapshot creation and restore are atomic. Restore recreates the exact active set, tags, and attachment chunks and records one restore head plus object versions for affected objects.
 - CLI sync bundles use the storage-core state payload and `SyncApplyRepo`; the duplicate direct-SQL apply path has been removed.
 
@@ -169,7 +148,7 @@ Key capabilities currently verified in the Rust storage core:
 - Entry, project, and attachment conflict resolution now has repository write-back APIs. Resolving a conflict writes a merge commit, updates the object head, records an object version, and then marks the conflict resolved. Attachment incoming-wins never fabricates remote content when the bytes are not locally available.
 - High-risk user-visible project, entry, and attachment mutations are wrapped in atomic transactions so commits, object rows, heads, and object versions succeed or roll back together.
 - `project_tags` are included in sync state. New payloads carry the complete tag set for each project, while old payloads that lack the tag field do not clear local tags. User-visible tag changes should use tracked tag APIs; temporary session search indexes do not enter history.
-- Initial key epochs use a random `mdbx-init-marker-v1` marker; configuring or changing an unlock method binds `mdbx-active-key-epoch-v1` active epoch wrapping. Full key rotation / retirement remains future work.
+- Initial key epochs use a random `mdbx-init-marker-v1` marker; configuring or changing an unlock method binds `mdbx-active-key-epoch-v1` active epoch wrapping. `rotate_key_epoch` rotates the active key and retains older wrappers for history. Follow the sync order in the [UniFFI reference](crates/mdbx-ffi/README.md).
 - New fields written after an official unlock use the epoch-tagged `MDBXFE2` outer envelope. Existing `MDBXAE1` ciphertext remains readable, while the `field-key-epochs-v1` critical extension prevents older MDBX2 writers from overwriting fields that use the new format.
 
 ## Implementation Rules
@@ -194,11 +173,21 @@ Client code should not directly write:
 - `tiga_policy_exceptions`
 - `security_audit_events`
 
-Batch user operations should normally produce one user-level commit, not one commit per object.
+Combine same-vault commands within the batch limits. Track a group ID and individual receipts when splitting a larger operation.
 
 Android and other clients should use repository/storage APIs for entry/project/attachment CRUD, tracked tag changes, and conflict resolution. Do not only update `conflicts.resolution`, and do not edit `project_tags` directly while skipping commits and sync state.
 
 For the current Monica for Android integration reference, see `docs/android/README.md`.
+
+## Browsing history and restoring entries
+
+`mdbx history list` groups ordinary saves by UTC day, device, branch and operation kind. `--expanded` expands daily groups. `--limit` counts 1–100 raw commits. Pass `next_cursor` back with `--cursor`, preserve each `commit_ids` list and merge matching groups across pages. `object_count` deduplicates within a page only.
+
+- `history show <commit>` reports affected objects, actions, revision availability and changed field names.
+- `history object <entry>` lists retained revisions. `history diff <entry> <from> <to>` compares field names without exposing values.
+- `history restore <entry> <source> --expected-head <current> --operation-id <uuid> --field password` targets the literal `password` key. Verify the Adapter's encoding and aliases such as `password_plain`. Omit `--field` to restore title and content while keeping the current location and policy. Use the entry head and reuse the operation ID for an identical retry.
+
+See the [client guide](CLIENT_INTEGRATION_GUIDE.md) for the corresponding UniFFI calls. Each part of `execute_grouped_write_operation` commits independently.
 
 ## Compatibility Checklist
 
@@ -206,7 +195,7 @@ Before claiming full support, a client should verify:
 
 - Monica-created MDBX vaults open correctly.
 - Nested folders can be created and selected as targets.
-- Batch move/copy/delete creates coalesced commits.
+- Batch move/copy/delete coalesces commands within limits and tracks each part of a split operation.
 - Tombstones prevent deleted objects from reappearing.
 - Two clients show the same item count for the same vault.
 - Conflicts are detected and displayed.
