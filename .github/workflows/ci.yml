@@ -206,7 +206,7 @@ jobs:
           cache-targets: false
 
       - name: Build MDBX3 production UniFFI library
-        run: cargo build -p mdbx-ffi --profile mdbx3-release
+        run: cargo rustc -p mdbx-ffi --lib --profile mdbx3-release --crate-type cdylib
 
       - name: Verify frozen MDBX2 bindings against current library
         run: |

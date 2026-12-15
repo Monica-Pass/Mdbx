@@ -20,6 +20,16 @@ param(
     [int] $Platform = 21,
 
     [Parameter()]
+    [ValidateSet('arm64-v8a', 'armeabi-v7a', 'x86_64')]
+    [string[]] $Abis = @('arm64-v8a', 'armeabi-v7a', 'x86_64'),
+
+    [Parameter()]
+    [switch] $Parallel,
+
+    [Parameter()]
+    [switch] $NoSccache,
+
+    [Parameter()]
     [string] $OutputRoot,
 
     [Parameter()]
@@ -33,6 +43,13 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+$allSupportedAbis = @('arm64-v8a', 'armeabi-v7a', 'x86_64')
+$selectedAbis = @($Abis | Select-Object -Unique)
+if ($selectedAbis.Count -eq 0) {
+    throw 'At least one Android ABI must be selected'
+}
+$isFullAbiSet = ($selectedAbis.Count -eq $allSupportedAbis.Count)
 
 function Resolve-ExistingPath {
     param([Parameter(Mandatory)][string] $Path)
@@ -147,6 +164,7 @@ New-Item -ItemType Directory -Force -Path $jniRoot, $reportRoot | Out-Null
 
 $previousNdkHome = $env:ANDROID_NDK_HOME
 $previousRustFlags = $env:RUSTFLAGS
+$previousRustcWrapper = $env:RUSTC_WRAPPER
 Push-Location $RepoRoot
 try {
     $env:ANDROID_NDK_HOME = $NdkPath
@@ -156,24 +174,75 @@ try {
     } else {
         "$previousRustFlags $buildIdFlag"
     }
-    & cargo ndk `
-        -t arm64-v8a `
-        -t armeabi-v7a `
-        -t x86_64 `
-        -P $Platform `
-        -o $jniRoot `
-        build -p mdbx-ffi --profile mdbx3-release
-    if ($LASTEXITCODE -ne 0) {
-        throw "cargo ndk failed with exit code $LASTEXITCODE"
+    if (-not $NoSccache -and
+        [string]::IsNullOrWhiteSpace($previousRustcWrapper) -and
+        (Get-Command sccache -ErrorAction SilentlyContinue)) {
+        $env:RUSTC_WRAPPER = 'sccache'
+    }
+
+    # Build cdylib only for Android so we skip unused staticlib (.a) and rlib
+    # LTO/archiving work on every ABI.
+    if ($Parallel -and $selectedAbis.Count -gt 1) {
+        $parallelTargetRoot = Join-Path $RepoRoot 'target\mdbx3-android-parallel'
+        Assert-UnderRoot -Path $parallelTargetRoot -Root $RepoRoot
+        $jobs = @()
+        foreach ($abi in $selectedAbis) {
+            $abiTargetDir = Join-Path $parallelTargetRoot $abi
+            $jobs += Start-Job -ScriptBlock {
+                param($WorkDir, $TargetAbi, $ApiPlatform, $JniOut, $Ndk, $RustFlagsVal, $RustcWrapperVal, $TargetDir)
+                $ErrorActionPreference = 'Stop'
+                Set-Location -LiteralPath $WorkDir
+                $env:ANDROID_NDK_HOME = $Ndk
+                $env:RUSTFLAGS = $RustFlagsVal
+                $env:CARGO_TARGET_DIR = $TargetDir
+                if (-not [string]::IsNullOrWhiteSpace($RustcWrapperVal)) {
+                    $env:RUSTC_WRAPPER = $RustcWrapperVal
+                }
+                & cargo ndk `
+                    -t $TargetAbi `
+                    -P $ApiPlatform `
+                    -o $JniOut `
+                    rustc -p mdbx-ffi --lib --profile mdbx3-release --crate-type cdylib
+                if ($LASTEXITCODE -ne 0) {
+                    throw "cargo ndk failed for $TargetAbi with exit code $LASTEXITCODE"
+                }
+            } -ArgumentList $RepoRoot, $abi, $Platform, $jniRoot, $NdkPath, $env:RUSTFLAGS, $env:RUSTC_WRAPPER, $abiTargetDir
+        }
+        try {
+            $jobs | Wait-Job | Out-Null
+            foreach ($job in $jobs) {
+                Receive-Job -Job $job
+                if ($job.State -ne 'Completed') {
+                    throw "Parallel Android build job failed with state $($job.State)"
+                }
+            }
+        }
+        finally {
+            $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        $ndkTargetArgs = @()
+        foreach ($abi in $selectedAbis) {
+            $ndkTargetArgs += @('-t', $abi)
+        }
+        & cargo ndk `
+            @ndkTargetArgs `
+            -P $Platform `
+            -o $jniRoot `
+            rustc -p mdbx-ffi --lib --profile mdbx3-release --crate-type cdylib
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo ndk failed with exit code $LASTEXITCODE"
+        }
     }
 }
 finally {
     Pop-Location
     $env:ANDROID_NDK_HOME = $previousNdkHome
     $env:RUSTFLAGS = $previousRustFlags
+    $env:RUSTC_WRAPPER = $previousRustcWrapper
 }
 
-foreach ($abi in @('arm64-v8a', 'armeabi-v7a', 'x86_64')) {
+foreach ($abi in $selectedAbis) {
     $libraryPath = Join-Path $jniRoot "$abi\libmdbx_ffi.so"
     if (-not (Test-Path -LiteralPath $libraryPath -PathType Leaf)) {
         throw "Missing MDBX3 Android library: $libraryPath"
@@ -192,15 +261,20 @@ $abiArgs = @(
     $abiVerifierPath,
     'verify-exports',
     '--baseline', $abiBaselinePath,
-    '--nm', $nmTool,
-    '--library', "arm64-v8a=$(Join-Path $jniRoot 'arm64-v8a\libmdbx_ffi.so')",
-    '--library', "armeabi-v7a=$(Join-Path $jniRoot 'armeabi-v7a\libmdbx_ffi.so')",
-    '--library', "x86_64=$(Join-Path $jniRoot 'x86_64\libmdbx_ffi.so')",
-    '--output', $abiReportPath
+    '--nm', $nmTool
 )
+foreach ($abi in $selectedAbis) {
+    $abiArgs += @('--library', "$abi=$(Join-Path $jniRoot "$abi\libmdbx_ffi.so")")
+}
+$abiArgs += @('--output', $abiReportPath)
 & python @abiArgs | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "MDBX3 Android ABI verification failed with exit code $LASTEXITCODE"
+}
+
+if (-not $isFullAbiSet) {
+    Get-Content -Raw -LiteralPath $abiReportPath
+    return
 }
 
 $manifestExitCode = 0
