@@ -123,7 +123,7 @@ impl VaultConnection {
         Self::apply_connection_pragmas(&conn)?;
         crate::migration::upgrade_to_latest(&conn)?;
         Self::apply_persistent_pragmas(&conn)?;
-        Self::cleanup_legacy_persistent_fts(&conn)?;
+        Self::prepare_local_indexes(&conn)?;
         Ok(Self {
             conn,
             #[cfg(feature = "filesystem-blob-store")]
@@ -156,7 +156,7 @@ impl VaultConnection {
             Self::apply_connection_pragmas(&conn)?;
             Self::apply_persistent_pragmas(&conn)?;
             schema::create_all_tables(&conn)?;
-            Self::cleanup_legacy_persistent_fts(&conn)?;
+            Self::prepare_local_indexes(&conn)?;
             Ok(Self {
                 conn,
                 #[cfg(feature = "filesystem-blob-store")]
@@ -187,7 +187,7 @@ impl VaultConnection {
         Self::apply_connection_pragmas(&conn)?;
         Self::apply_persistent_pragmas(&conn)?;
         schema::create_all_tables(&conn)?;
-        Self::cleanup_legacy_persistent_fts(&conn)?;
+        Self::prepare_local_indexes(&conn)?;
         Ok(Self {
             conn,
             #[cfg(feature = "filesystem-blob-store")]
@@ -210,6 +210,7 @@ impl VaultConnection {
     fn apply_connection_pragmas(conn: &Connection) -> StorageResult<()> {
         conn.execute_batch(
             "PRAGMA foreign_keys=ON;
+             PRAGMA temp_store=MEMORY;
              PRAGMA busy_timeout=5000;",
         )
         .map_err(StorageError::Database)
@@ -223,8 +224,9 @@ impl VaultConnection {
         .map_err(StorageError::Database)
     }
 
-    fn cleanup_legacy_persistent_fts(conn: &Connection) -> StorageResult<()> {
-        conn.execute_batch("DROP TABLE IF EXISTS main.project_titles_fts;")
+    fn prepare_local_indexes(conn: &Connection) -> StorageResult<()> {
+        conn.execute_batch("DROP TABLE IF EXISTS main.project_titles_fts;
+            CREATE INDEX IF NOT EXISTS idx_snapshot_summary_seek ON snapshots(created_at DESC, snapshot_id DESC);")
             .map_err(StorageError::Database)
     }
 
@@ -505,9 +507,14 @@ impl VaultConnection {
     fn invalidate_local_acceleration(&mut self) {
         // Discard plaintext title tokens along with the other session caches.
         #[cfg(feature = "derived-search-index")]
-        let _ = self
-            .conn
-            .execute_batch("DROP TABLE IF EXISTS temp.project_titles_fts;");
+        let _ = self.conn.execute_batch(
+            "DROP TABLE IF EXISTS temp.project_titles_fts;
+                DROP TABLE IF EXISTS temp.title_index_version;
+                DROP TRIGGER IF EXISTS temp.title_insert;
+                DROP TRIGGER IF EXISTS temp.title_change;
+                DROP TRIGGER IF EXISTS temp.title_delete;
+                DROP TABLE IF EXISTS temp.dirty_titles;",
+        );
         self.authenticated_device = None;
         self.glitter_auth_deadline = None;
         self.metadata_cache

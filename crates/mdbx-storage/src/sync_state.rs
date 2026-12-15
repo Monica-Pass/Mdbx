@@ -478,7 +478,9 @@ impl StateSelection {
         }
         // Only fixed schema identifiers and trigger kinds are interpolated.
         // A profile change also transports the owning project and vice versa.
-        let kinds = if kind == "project" {
+        let kinds = if kind == "attachment-row" {
+            "entity_kind IN ('attachment', 'attachment-metadata')".to_string()
+        } else if kind == "project" {
             "entity_kind IN ('project', 'collection-profile')".to_string()
         } else {
             format!("entity_kind = '{kind}'")
@@ -1297,7 +1299,7 @@ pub(crate) fn load_attachment_rows(
     conn: &VaultConnection,
     selection: StateSelection,
 ) -> StorageResult<Vec<AttachmentRow>> {
-    let predicate = selection.predicate("attachment_id", "attachment");
+    let predicate = selection.predicate("attachment_id", "attachment-row");
     let mut stmt = conn.inner().prepare_cached(&format!(
         "SELECT attachment_id, project_id, entry_id, file_name_ct,
                 media_type_ct, storage_mode, content_hash,
@@ -1350,7 +1352,22 @@ pub(crate) fn load_attachment_chunk_rows(
     conn: &VaultConnection,
     selection: StateSelection,
 ) -> StorageResult<Vec<AttachmentChunkRow>> {
-    let predicate = selection.predicate("attachment_id", "attachment");
+    load_selected_chunks(conn, selection.predicate("attachment_id", "attachment"))
+}
+
+pub(crate) fn load_metadata_chunks(
+    conn: &VaultConnection,
+) -> StorageResult<Vec<AttachmentChunkRow>> {
+    load_selected_chunks(
+        conn,
+        StateSelection::Pending.predicate("attachment_id", "attachment-metadata"),
+    )
+}
+
+fn load_selected_chunks(
+    conn: &VaultConnection,
+    predicate: String,
+) -> StorageResult<Vec<AttachmentChunkRow>> {
     let mut stmt = conn.inner().prepare_cached(&format!(
         "SELECT attachment_id, chunk_index, chunk_hash, chunk_ct,
                 external_uri_ct, stored_size, created_at

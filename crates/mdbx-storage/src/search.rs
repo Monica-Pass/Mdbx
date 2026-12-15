@@ -50,8 +50,21 @@ impl SearchService {
                  CREATE VIRTUAL TABLE IF NOT EXISTS temp.project_titles_fts USING fts5(
                      project_id UNINDEXED,
                      title,
+                     folded UNINDEXED,
                      tokenize='unicode61 remove_diacritics 2'
-                 );",
+                 );
+                 CREATE TEMP TABLE IF NOT EXISTS title_index_version(version INTEGER);
+                 CREATE TEMP TABLE IF NOT EXISTS dirty_titles(id INTEGER PRIMARY KEY);
+                 CREATE TEMP TRIGGER IF NOT EXISTS title_insert AFTER INSERT ON main.projects BEGIN
+                    INSERT OR IGNORE INTO dirty_titles VALUES(NEW.rowid);
+                 END;
+                 CREATE TEMP TRIGGER IF NOT EXISTS title_change AFTER UPDATE OF title_ct, deleted, project_id ON main.projects BEGIN
+                    INSERT OR IGNORE INTO dirty_titles VALUES(OLD.rowid);
+                    INSERT OR IGNORE INTO dirty_titles VALUES(NEW.rowid);
+                 END;
+                 CREATE TEMP TRIGGER IF NOT EXISTS title_delete AFTER DELETE ON main.projects BEGIN
+                    INSERT OR IGNORE INTO dirty_titles VALUES(OLD.rowid);
+                 END;",
             )
             .map_err(StorageError::Database)
     }
@@ -82,8 +95,13 @@ impl SearchService {
         // 插入新索引
         conn.inner()
             .execute(
-                "INSERT INTO project_titles_fts (project_id, title) VALUES (?1, ?2)",
-                params![project_id, title],
+                "INSERT INTO temp.project_titles_fts (rowid, project_id, title, folded)
+                 SELECT rowid, project_id, ?2, ?3 FROM projects WHERE project_id=?1 AND deleted=0",
+                params![
+                    project_id,
+                    title,
+                    Zeroizing::new(title.to_lowercase()).as_str()
+                ],
             )
             .map_err(StorageError::Database)?;
 
@@ -121,7 +139,7 @@ impl SearchService {
         // transaction. Rebuilding temp data should not start a vault write.
         let db = conn.inner();
         db.execute_batch("SAVEPOINT mdbx_rebuild_fts")?;
-        let result = Self::replace_titles(conn).and_then(|count| {
+        let result = Self::replace_titles(conn, true).and_then(|count| {
             db.execute_batch("RELEASE mdbx_rebuild_fts")?;
             Ok(count)
         });
@@ -131,21 +149,59 @@ impl SearchService {
         result
     }
 
-    fn replace_titles(conn: &VaultConnection) -> StorageResult<u32> {
+    // TEMP triggers roll back with the write that dirtied the title. Other
+    // connections cannot fire them, so use SQLite's per-connection data version.
+    fn refresh_titles(conn: &VaultConnection) -> StorageResult<()> {
+        Self::ensure_temp_fts(conn)?;
         let db = conn.inner();
-        db.execute("DELETE FROM temp.project_titles_fts", [])?;
-        let mut projects =
-            db.prepare("SELECT project_id, title_ct FROM projects WHERE deleted = 0")?;
-        let mut insert =
-            db.prepare("INSERT INTO temp.project_titles_fts (project_id, title) VALUES (?1, ?2)")?;
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.title_index_version WHERE version=(SELECT data_version FROM pragma_data_version))",
+            [], |row| row.get(0),
+        )?;
+        if !current {
+            Self::rebuild_fts_index(conn)?;
+        } else if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.dirty_titles)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            Self::replace_titles(conn, false)?;
+        }
+        Ok(())
+    }
+
+    fn replace_titles(conn: &VaultConnection, full: bool) -> StorageResult<u32> {
+        let db = conn.inner();
+        let selection = if full {
+            db.execute("DELETE FROM temp.project_titles_fts", [])?;
+            "SELECT project_id, title_ct, rowid FROM projects WHERE deleted = 0"
+        } else {
+            db.execute("DELETE FROM temp.project_titles_fts WHERE rowid IN (SELECT id FROM temp.dirty_titles)", [])?;
+            "SELECT project_id, title_ct, rowid FROM projects WHERE deleted = 0 AND rowid IN (SELECT id FROM temp.dirty_titles)"
+        };
+        let mut projects = db.prepare(selection)?;
+        let mut insert = db.prepare("INSERT INTO temp.project_titles_fts (rowid, project_id, title, folded) VALUES (?1, ?2, ?3, ?4)")?;
         let mut rows = projects.query([])?;
         let mut count = 0u32;
         while let Some(row) = rows.next()? {
             let project_id: String = row.get(0)?;
             let title_ct = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
             let title = Zeroizing::new(Self::decrypt_title(conn, &project_id, title_ct)?);
-            insert.execute(params![project_id, title.as_str()])?;
+            let folded = Zeroizing::new(title.to_lowercase());
+            insert.execute(params![
+                row.get::<_, i64>(2)?,
+                project_id,
+                title.as_str(),
+                folded.as_str()
+            ])?;
             count = count.saturating_add(1);
+        }
+        db.execute("DELETE FROM temp.dirty_titles", [])?;
+        if full {
+            db.execute_batch(
+                "DELETE FROM temp.title_index_version;
+                INSERT INTO temp.title_index_version SELECT data_version FROM pragma_data_version;",
+            )?;
         }
         Ok(count)
     }
@@ -300,15 +356,34 @@ impl SearchService {
 
     /// 全文搜索项目标题。
     ///
-    /// 优先按 FTS5 相关性排序。索引未命中时，逐行解密标题做子串匹配。
+    /// 按相关性返回前 50 条标题匹配结果。
     pub fn search_by_title(
         conn: &VaultConnection,
         query: &str,
     ) -> StorageResult<Vec<SearchResult>> {
+        Self::search_by_title_page(conn, query, 0, 50)
+    }
+
+    /// Offset counts matching titles. Equal scores use update time and project ID.
+    pub fn search_by_title_page(
+        conn: &VaultConnection,
+        query: &str,
+        offset: usize,
+        limit: usize,
+    ) -> StorageResult<Vec<SearchResult>> {
+        if !(1..=100).contains(&limit) || offset > i64::MAX as usize {
+            return Err(StorageError::Validation("invalid title search page".into()));
+        }
         if query.trim().is_empty() {
             return Ok(Vec::new());
         }
-        Self::search_filtered(conn, Some(query), "p.deleted = 0", Vec::new(), true)
+        Self::search_filtered(
+            conn,
+            Some(query),
+            "p.deleted = 0",
+            Vec::new(),
+            Some((offset, limit)),
+        )
     }
 
     /// 按标签搜索项目。
@@ -450,7 +525,7 @@ impl SearchService {
             title_query,
             &conditions.join(" AND "),
             param_values,
-            false,
+            None,
         )
     }
 
@@ -459,68 +534,82 @@ impl SearchService {
         title: Option<&str>,
         filters: &str,
         mut values: Vec<String>,
-        ranked: bool,
+        page: Option<(usize, usize)>,
     ) -> StorageResult<Vec<SearchResult>> {
         Self::ensure_searchable(conn)?;
         let query = title.map(str::trim).filter(|q| !q.is_empty());
-        if let Some(text) = query {
-            let fts_query = Self::build_fts_query(text);
-            if !fts_query.is_empty() {
-                values.push(fts_query);
-                let indexed = Self::search_index(conn, filters, &values, ranked);
-                values.pop();
+        let (offset, limit) = page.unwrap_or((0, 50));
+        conn.with_read_transaction(|| {
+            if let Some(text) = query {
+                let fts_query = Self::build_fts_query(text);
+                let indexed = Self::refresh_titles(conn).and_then(|()| {
+                    values.push(fts_query);
+                    values.push(text.to_lowercase());
+                    let results = Self::search_index(conn, filters, &values, page);
+                    values.truncate(values.len() - 2);
+                    results
+                });
                 match indexed {
-                    Ok(rows) if !rows.is_empty() => return Self::enrich_results(conn, rows),
-                    Ok(_) => (),
+                    Ok(rows) => return Self::enrich_results(conn, rows),
                     Err(StorageError::Database(rusqlite::Error::SqliteFailure(
                         _,
                         Some(message),
                     ))) if message.contains("no such module: fts5")
                         || message.contains("fts5: syntax error")
-                        || message.contains("unterminated string") => {}
+                        || message.contains("unterminated string") =>
+                    {
+                        // Fall through to literal matching on decrypted titles.
+                    }
                     Err(error) => return Err(error),
                 }
             }
-        }
-
-        // Apply LIMIT after matching. Only decrypt summaries for returned rows.
-        let needle = query.map(str::to_lowercase);
-        let mut stmt = conn.inner().prepare_cached(&format!(
-            "SELECT p.project_id, p.title_ct, p.summary_ct, p.updated_at, NULL
-             FROM projects p WHERE {filters} ORDER BY p.updated_at DESC, p.project_id DESC"
-        ))?;
-        let rows = stmt.query(params_from_iter(&values))?;
-        let results = Self::read_search_rows(conn, rows, needle.as_deref())?;
-        Self::enrich_results(conn, results)
+            let needle = query.map(str::to_lowercase);
+            let mut stmt = conn.inner().prepare_cached(&format!(
+                "SELECT p.project_id, p.title_ct, p.summary_ct, p.updated_at, NULL
+                 FROM projects p WHERE {filters} ORDER BY p.updated_at DESC, p.project_id DESC"
+            ))?;
+            let rows = stmt.query(params_from_iter(&values))?;
+            let results = Self::read_search_rows(conn, rows, needle.as_deref(), offset, limit)?;
+            Self::enrich_results(conn, results)
+        })
     }
 
     fn search_index(
         conn: &VaultConnection,
         filters: &str,
         values: &[String],
-        ranked: bool,
+        page: Option<(usize, usize)>,
     ) -> StorageResult<Vec<SearchResult>> {
-        Self::ensure_temp_fts(conn)?;
-        let (score, order) = if ranked {
-            ("-fts.rank", "fts.rank")
+        let (offset, limit) = page.unwrap_or((0, 50));
+        let score = if page.is_some() { "-hits.rank" } else { "NULL" };
+        let needle = values.len();
+        let fts = needle - 1;
+        let hits = if values[fts - 1].is_empty() {
+            format!("SELECT NULL AS rowid, NULL AS rank WHERE ?{fts} IS NULL")
         } else {
-            ("NULL", "p.updated_at DESC")
+            format!("SELECT rowid, rank FROM temp.project_titles_fts WHERE project_titles_fts MATCH ?{fts}")
         };
         let mut stmt = conn.inner().prepare_cached(&format!(
-            "SELECT p.project_id, p.title_ct, p.summary_ct, p.updated_at, {score}
-             FROM project_titles_fts fts JOIN projects p ON p.project_id = fts.project_id
-             WHERE {filters} AND project_titles_fts MATCH ?{}
-             ORDER BY {order} LIMIT 50",
-            values.len()
+            "WITH hits AS MATERIALIZED ({hits})
+             SELECT p.project_id, p.title_ct, p.summary_ct, p.updated_at, {score} AS score
+             FROM temp.project_titles_fts AS t JOIN projects p ON p.rowid=t.rowid
+             LEFT JOIN hits ON hits.rowid=t.rowid
+             WHERE {filters} AND (hits.rowid IS NOT NULL OR instr(t.folded, ?{needle}) > 0)
+             ORDER BY score DESC, p.updated_at DESC, p.project_id DESC LIMIT ? OFFSET ?"
         ))?;
-        let rows = stmt.query(params_from_iter(values))?;
-        Self::read_search_rows(conn, rows, None)
+        let mut params: Vec<&dyn rusqlite::ToSql> =
+            values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        params.extend([&limit as &dyn rusqlite::ToSql, &offset]);
+        let rows = stmt.query(params.as_slice())?;
+        Self::read_search_rows(conn, rows, None, 0, limit)
     }
 
     fn read_search_rows(
         conn: &VaultConnection,
         mut rows: rusqlite::Rows<'_>,
         needle: Option<&str>,
+        mut offset: usize,
+        limit: usize,
     ) -> StorageResult<Vec<SearchResult>> {
         let mut results = Vec::new();
         while let Some(row) = rows.next()? {
@@ -532,6 +621,11 @@ impl SearchService {
                     title.zeroize();
                     continue;
                 }
+            }
+            if offset > 0 {
+                title.zeroize();
+                offset -= 1;
+                continue;
             }
             let summary = match row.get::<_, Option<Vec<u8>>>(2)? {
                 Some(bytes) => Self::decrypt_summary(conn, &project_id, &bytes)?,
@@ -546,7 +640,7 @@ impl SearchService {
                 updated_at: row.get(3)?,
                 relevance_score: row.get(4)?,
             });
-            if results.len() == 50 {
+            if results.len() == limit {
                 break;
             }
         }
@@ -726,7 +820,9 @@ fn create_project_tag_commit(
     ctx: &CommitContext,
     project_id: &str,
 ) -> StorageResult<()> {
-    ctx.create_commit(conn, "change", "project", &[project_id.to_string()], &[])?;
+    let project = ProjectRepo::get_by_id(conn, project_id)?
+        .ok_or_else(|| StorageError::NotFound(project_id.into()))?;
+    ProjectRepo::update(conn, ctx, &project)?;
     Ok(())
 }
 
@@ -857,6 +953,74 @@ mod tests {
         assert_eq!(indexed, project.project_id);
         conn.inner().execute_batch("ROLLBACK;").unwrap();
         assert_eq!(SearchService::rebuild_fts_index(&conn).unwrap(), 1);
+    }
+
+    #[test]
+    fn indexed_and_infix_matches_coexist_across_crud_and_rollback() {
+        let (conn, ctx) = setup();
+        let mut project = ProjectRepo::create(&conn, &ctx, "银行账户 Bank", None, None).unwrap();
+        ProjectRepo::create(&conn, &ctx, "招商银行 MyBank", None, None).unwrap();
+        SearchService::rebuild_fts_index(&conn).unwrap();
+        let find = |text| SearchService::search_by_title(&conn, text).unwrap();
+        assert_eq!(find("银行").len(), 2);
+        assert_eq!(find("bAnK").len(), 2);
+        assert_eq!(find("Bank OR MyBank").len(), 2);
+        project.title_ct = b"Travel".to_vec();
+        conn.inner().execute_batch("BEGIN").unwrap();
+        ProjectRepo::update(&conn, &ctx, &project).unwrap();
+        assert_eq!(find("Bank").len(), 1);
+        assert!(find("Travel")[0].relevance_score.is_some());
+        conn.inner().execute_batch("ROLLBACK").unwrap();
+        assert_eq!(find("Bank").len(), 2);
+        assert!(find("Travel").is_empty());
+        ProjectRepo::soft_delete(&conn, &ctx, &project.project_id).unwrap();
+        assert_eq!(find("Bank").len(), 1);
+        ProjectRepo::restore(&conn, &ctx, &project.project_id, None).unwrap();
+        assert_eq!(find("Bank").len(), 2);
+    }
+
+    #[test]
+    fn title_pages_are_bounded_and_stable_for_equal_timestamps() {
+        let (conn, ctx) = setup();
+        for _ in 0..57 {
+            ProjectRepo::create(&conn, &ctx, "Bank", None, None).unwrap();
+        }
+        conn.inner()
+            .execute("UPDATE projects SET updated_at='2026-01-01'", [])
+            .unwrap();
+        let mut rows = SearchService::search_by_title(&conn, "bank").unwrap();
+        assert_eq!(rows.len(), 50);
+        rows.extend(SearchService::search_by_title_page(&conn, "bank", 50, 10).unwrap());
+        assert_eq!(rows.len(), 57);
+        assert!(rows
+            .windows(2)
+            .all(|pair| pair[0].project_id > pair[1].project_id));
+        assert!(SearchService::search_by_title_page(&conn, "bank", 57, 1)
+            .unwrap()
+            .is_empty());
+        assert!(SearchService::search_by_title_page(&conn, "bank", 0, 101).is_err());
+    }
+
+    #[test]
+    fn title_index_tracks_another_connection() {
+        let path = std::env::temp_dir().join(format!("mdbx-search-{}.mdbx", uuid::Uuid::new_v4()));
+        let conn = VaultConnection::create(&path).unwrap();
+        initialize_vault(&conn, &VaultInitParams::default()).unwrap();
+        let ctx = CommitContext::new("writer".into());
+        let mut project = ProjectRepo::create(&conn, &ctx, "Bank", None, None).unwrap();
+        SearchService::rebuild_fts_index(&conn).unwrap();
+        let writer = VaultConnection::open(&path).unwrap();
+        project.title_ct = b"Travel".to_vec();
+        ProjectRepo::update(&writer, &ctx, &project).unwrap();
+        assert!(SearchService::search_by_title(&conn, "Bank")
+            .unwrap()
+            .is_empty());
+        assert!(SearchService::search_by_title(&conn, "Travel").unwrap()[0]
+            .relevance_score
+            .is_some());
+        drop(writer);
+        drop(conn);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

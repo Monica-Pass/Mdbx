@@ -3241,10 +3241,11 @@ fn apply_sync_bundle(
     }
 
     let device_id = latest_device_id(conn)?.unwrap_or_else(|| "mdbx-cli-sync".to_string());
-    SyncApplyRepo::apply_batch_mut(
+    SyncApplyRepo::apply_incremental_batch_mut(
         conn,
         &CommitContext::new(device_id),
         &CommitBatch::new(bundle.commits.clone(), 0, true),
+        &[],
     )
     .map_err(|e| format!("storage-core sync apply failed: {e}"))
 }
@@ -5640,6 +5641,31 @@ mod tests {
         assert_eq!(source_plan, backup_plan);
         assert_eq!(source_plan.format_version.as_deref(), Some("MDBX-1"));
         assert!(source_plan.requires_upgrade);
+    }
+
+    #[test]
+    fn complete_bundle_missing_parent_rolls_back_all_commits() {
+        let source = TempVault::new();
+        let target = TempVault::new();
+        run(init_cli(&source.path())).unwrap();
+        backup_vault(&source.path(), &target.path());
+        let conn = open_unlocked(&source.path());
+        let ctx = CommitContext::new("source-device".into());
+        for title in ["first", "last"] {
+            ProjectRepo::create(&conn, &ctx, title, None, None).unwrap();
+        }
+        let mut bundle = export_sync_bundle(&conn).unwrap();
+        let mut peer = open_unlocked(&target.path());
+        let before = PeerSyncService::current_checkpoint(&peer).unwrap();
+        let last = bundle.commits.last_mut().unwrap();
+        let parents = std::mem::replace(&mut last.parent_ids, vec!["missing-parent".into()]);
+        let result = apply_sync_bundle(&mut peer, &bundle);
+        assert_eq!(PeerSyncService::current_checkpoint(&peer).unwrap(), before);
+        assert!(result.is_err());
+        assert!(ProjectRepo::list_all(&peer).unwrap().is_empty());
+        bundle.commits.last_mut().unwrap().parent_ids = parents;
+        apply_sync_bundle(&mut peer, &bundle).unwrap();
+        assert_eq!(ProjectRepo::list_all(&peer).unwrap().len(), 2);
     }
 
     #[test]

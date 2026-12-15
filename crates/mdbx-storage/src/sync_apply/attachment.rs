@@ -16,11 +16,19 @@ use super::{commit_graph_apply, commit_graph_apply::ObjectDecision, object_merge
 pub(super) fn apply_attachments(
     conn: &VaultConnection,
     ctx: &CommitContext,
-    _incoming_commit_id: &str,
-    attachments: &[AttachmentRow],
+    state: &crate::sync_state::SyncStatePayload,
+    reuse_chunks: bool,
 ) -> StorageResult<AttachmentApplyResult> {
     let mut result = AttachmentApplyResult::default();
-    for row in attachments {
+    let replacements: HashSet<_> = state
+        .attachment_chunks
+        .iter()
+        .map(|chunk| chunk.attachment_id.as_str())
+        .collect();
+    for row in &state.attachments {
+        let metadata_only = reuse_chunks
+            && row.chunk_count > 0
+            && !replacements.contains(row.attachment_id.as_str());
         if TombstoneRepo::is_permanently_purged(conn, "attachment", &row.attachment_id)? {
             continue;
         }
@@ -34,6 +42,11 @@ pub(super) fn apply_attachments(
             &row.attachment_id,
             &row.head_commit_id,
         )? {
+            ObjectDecision::Insert if metadata_only => {
+                return Err(StorageError::Validation(
+                    "attachment delta requires existing content".into(),
+                ));
+            }
             ObjectDecision::Insert => {
                 conn.inner().execute(
                     "INSERT INTO attachments (attachment_id, project_id, entry_id,
@@ -64,6 +77,17 @@ pub(super) fn apply_attachments(
                 result.ids.insert(row.attachment_id.clone());
             }
             ObjectDecision::FastForward => {
+                if metadata_only {
+                    let local =
+                        ObjectVersionRepo::current_attachment_row(conn, &row.attachment_id)?;
+                    if !attachment_content_matches(&local, row)
+                        || !AttachmentRepo::verify_integrity(conn, &row.attachment_id)?
+                    {
+                        return Err(StorageError::Validation(
+                            "attachment delta content mismatch".into(),
+                        ));
+                    }
+                }
                 conn.inner().execute(
                     "UPDATE attachments SET project_id = ?2, entry_id = ?3,
                      file_name_ct = ?4, media_type_ct = ?5, storage_mode = ?6,
@@ -91,16 +115,23 @@ pub(super) fn apply_attachments(
                         row.updated_by_device_id,
                     ],
                 )?;
-                conn.inner().execute(
-                    "DELETE FROM attachment_chunks WHERE attachment_id = ?1",
-                    params![row.attachment_id],
-                )?;
+                if !metadata_only {
+                    conn.inner().execute(
+                        "DELETE FROM attachment_chunks WHERE attachment_id = ?1",
+                        params![row.attachment_id],
+                    )?;
+                }
                 ObjectVersionRepo::record_attachment_row(conn, &row.head_commit_id, row)?;
                 result.ids.insert(row.attachment_id.clone());
             }
             ObjectDecision::Conflict { local_head } => {
                 let merge = merge_or_record_attachment_conflict(conn, ctx, row, &local_head)?;
                 result.conflict_count += merge.conflict_count;
+                if metadata_only && merge.replace_incoming_chunks {
+                    return Err(StorageError::Validation(
+                        "attachment merge requires replacement content".into(),
+                    ));
+                }
                 if merge.replace_incoming_chunks {
                     result.ids.insert(row.attachment_id.clone());
                 }

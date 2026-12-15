@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use rusqlite::params;
 
 use crate::connection::VaultConnection;
@@ -59,35 +57,48 @@ impl CommitGraphRepo {
         left: &str,
         right: &str,
     ) -> StorageResult<Option<String>> {
-        // Only the left side is unordered. Preserve the right-hand DFS order
-        // when several common parents could be chosen as the merge base.
-        let left_ancestors = Self::ancestor_set(conn, left)?;
-        let mut stack = vec![right.to_string()];
-        let mut seen = HashSet::new();
-        while let Some(commit_id) = stack.pop() {
-            if !seen.insert(commit_id.clone()) {
-                continue;
-            }
-            if left_ancestors.contains(&commit_id) {
-                return Ok(Some(commit_id));
-            }
-            stack.extend(Self::parent_ids(conn, &commit_id)?);
+        if Self::is_ancestor(conn, right, left)? {
+            return Ok(Some(right.to_owned()));
         }
-        Ok(None)
-    }
-
-    fn ancestor_set(conn: &VaultConnection, head: &str) -> StorageResult<HashSet<String>> {
-        let mut stmt = conn
-            .inner()
-            .prepare_cached(&format!("{ANCESTORS} SELECT commit_id FROM ancestors"))?;
-        let rows = stmt.query_map([head], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        if Self::is_ancestor(conn, left, right)? {
+            return Ok(Some(left.to_owned()));
+        }
+        // Common ancestors are closed under parent edges. Removing their direct
+        // parents therefore excludes every dominated candidate, even on a DAG.
+        // Break criss-cross ties by ID, independently of which peer sent the batch.
+        let mut stmt = conn.inner().prepare_cached(&format!(
+            "{ANCESTORS}, other(commit_id) AS (
+                VALUES (?2) UNION SELECT p.parent_commit_id FROM commit_parents p
+                JOIN other ON other.commit_id=p.commit_id
+             ), shared(commit_id) AS MATERIALIZED (
+                SELECT commit_id FROM ancestors INTERSECT SELECT commit_id FROM other
+             ), bases AS (
+                SELECT commit_id FROM shared EXCEPT
+                SELECT p.parent_commit_id FROM shared s JOIN commit_parents p ON s.commit_id=p.commit_id
+             ) SELECT MAX(commit_id) FROM bases"
+        ))?;
+        Ok(stmt.query_row(params![left, right], |row| row.get(0))?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_base_is_symmetric_and_excludes_older_common_ancestors() {
+        let conn = VaultConnection::open_in_memory().unwrap();
+        conn.inner().execute_batch("CREATE TEMP TABLE commit_parents(commit_id TEXT,parent_commit_id TEXT,PRIMARY KEY(commit_id,parent_commit_id));
+          INSERT INTO commit_parents VALUES ('L','B'),('B','O'),('R','B'),('R','Z'),('Z','O')").unwrap();
+        for (left, right) in [("L", "R"), ("R", "L")] {
+            assert_eq!(
+                CommitGraphRepo::nearest_known_common_parent(&conn, left, right)
+                    .unwrap()
+                    .as_deref(),
+                Some("B")
+            );
+        }
+    }
 
     #[test]
     fn shared_ancestors_keep_merge_order_and_terminate_on_cycles() {

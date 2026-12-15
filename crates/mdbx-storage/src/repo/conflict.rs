@@ -1088,6 +1088,17 @@ impl ConflictRepo {
             &commit_id,
             &bump_object_clock(&current.object_clock),
         )?;
+        if let Some(tags) = ObjectVersionRepo::project_version_tags(
+            conn,
+            &conflict.object_id,
+            &conflict.incoming_commit_id,
+        )? {
+            ObjectVersionRepo::replace_tags(
+                conn,
+                &conflict.object_id,
+                &tags.into_iter().collect(),
+            )?;
+        }
         ObjectVersionRepo::record_project_current(conn, &commit_id, &conflict.object_id)?;
         Ok(())
     }
@@ -2321,7 +2332,14 @@ mod tests {
         let mut incoming = local.clone();
         incoming.title_ct = b"Incoming".to_vec();
         incoming.head_commit_id = incoming_commit.clone();
-        ObjectVersionRepo::record_project_row(&conn, &incoming_commit, &incoming).unwrap();
+        let tags = vec!["incoming".to_owned()];
+        ObjectVersionRepo::record_project_with_tags(
+            &conn,
+            &incoming_commit,
+            &incoming,
+            Some(&tags),
+        )
+        .unwrap();
 
         let conflict = ConflictRepo::create(
             &conn,
@@ -2348,6 +2366,19 @@ mod tests {
 
         assert_eq!(resolved.resolution, ConflictResolution::IncomingWins);
         assert_eq!(updated.title_ct, b"Incoming");
+        assert_eq!(
+            ObjectVersionRepo::current_tags(&conn, &project.project_id).unwrap(),
+            tags
+        );
+        assert_eq!(
+            ObjectVersionRepo::project_version_tags(
+                &conn,
+                &project.project_id,
+                &updated.head_commit_id
+            )
+            .unwrap(),
+            Some(tags)
+        );
         assert!(ObjectVersionRepo::get_project(
             &conn,
             &project.project_id,

@@ -1,4 +1,5 @@
 use rusqlite::params;
+use std::collections::{BTreeSet, HashMap};
 
 use mdbx_core::model::ConflictObjectType;
 
@@ -15,24 +16,36 @@ use super::{commit_graph_apply, commit_graph_apply::ObjectDecision, object_merge
 pub(super) fn apply_projects(
     conn: &VaultConnection,
     ctx: &CommitContext,
-    _incoming_commit_id: &str,
     projects: &[ProjectRow],
+    tag_sets: Option<&[ProjectTagSetRow]>,
+    fast_forward: bool,
 ) -> StorageResult<u32> {
+    let mut tags = HashMap::new();
+    for set in tag_sets.unwrap_or_default() {
+        let normalized = set
+            .tags
+            .iter()
+            .map(|t| t.trim().to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect::<BTreeSet<_>>();
+        if tags.insert(set.project_id.as_str(), normalized).is_some() {
+            return Err(StorageError::Validation("duplicate project tag set".into()));
+        }
+    }
     let mut conflicts = 0;
     for row in projects {
         if TombstoneRepo::is_permanently_purged(conn, "project", &row.project_id)? {
             continue;
         }
-        if CommitGraphRepo::commit_exists(conn, &row.head_commit_id)? {
-            ObjectVersionRepo::record_project_row(conn, &row.head_commit_id, row)?;
-        }
-        match commit_graph_apply::object_apply_decision(
+        let incoming_tags = tags.remove(row.project_id.as_str());
+        let decision = commit_graph_apply::object_apply_decision(
             conn,
             "projects",
             "project_id",
             &row.project_id,
             &row.head_commit_id,
-        )? {
+        )?;
+        match decision {
             ObjectDecision::Insert => {
                 conn.inner().execute(
                     "INSERT INTO projects (project_id, title_ct, summary_ct, group_id, icon_ref,
@@ -66,6 +79,9 @@ pub(super) fn apply_projects(
                         ));
                     }
                     CollectionProfileRepo::apply_synced_row(conn, profile)?;
+                }
+                if let Some(values) = incoming_tags {
+                    ObjectVersionRepo::replace_tags(conn, &row.project_id, &values)?;
                 }
                 ObjectVersionRepo::record_project_current(
                     conn,
@@ -108,6 +124,9 @@ pub(super) fn apply_projects(
                     }
                     CollectionProfileRepo::apply_synced_row(conn, profile)?;
                 }
+                if let Some(values) = incoming_tags {
+                    ObjectVersionRepo::replace_tags(conn, &row.project_id, &values)?;
+                }
                 ObjectVersionRepo::record_project_current(
                     conn,
                     &row.head_commit_id,
@@ -115,38 +134,64 @@ pub(super) fn apply_projects(
                 )?;
             }
             ObjectDecision::Conflict { local_head } => {
-                conflicts += merge_or_record_project_conflict(conn, ctx, row, &local_head)?;
+                let values = incoming_tags.map(|set| set.into_iter().collect::<Vec<_>>());
+                ObjectVersionRepo::record_project_with_tags(
+                    conn,
+                    &row.head_commit_id,
+                    row,
+                    values.as_deref(),
+                )?;
+                conflicts += merge_or_record_project_conflict(conn, ctx, row, &local_head, values)?;
             }
-            ObjectDecision::Skip => {}
+            ObjectDecision::Skip => {
+                // Older writers can advance a branch for tags alone, leaving the project head unchanged.
+                if fast_forward {
+                    if let Some(values) = incoming_tags {
+                        let same_head: bool = conn.inner().query_row(
+                            "SELECT head_commit_id=?2 FROM projects WHERE project_id=?1",
+                            params![row.project_id, row.head_commit_id],
+                            |r| r.get(0),
+                        )?;
+                        if same_head {
+                            ObjectVersionRepo::replace_tags(conn, &row.project_id, &values)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (id, values) in tags {
+        if !TombstoneRepo::is_permanently_purged(conn, "project", id)? {
+            if fast_forward {
+                ObjectVersionRepo::replace_tags(conn, id, &values)?;
+            } else {
+                merge_tags(conn, id, values, None)?;
+            }
         }
     }
     Ok(conflicts)
 }
 
-pub(super) fn apply_project_tags(
+fn merge_tags(
     conn: &VaultConnection,
-    tag_sets: &[ProjectTagSetRow],
+    id: &str,
+    incoming: BTreeSet<String>,
+    base: Option<Vec<String>>,
 ) -> StorageResult<()> {
-    for row in tag_sets {
-        if TombstoneRepo::is_permanently_purged(conn, "project", &row.project_id)? {
-            continue;
-        }
-        conn.inner().execute(
-            "DELETE FROM project_tags WHERE project_id = ?1",
-            params![row.project_id],
-        )?;
-        for tag in &row.tags {
-            let trimmed = tag.trim().to_lowercase();
-            if trimmed.is_empty() {
-                continue;
-            }
-            conn.inner().execute(
-                "INSERT OR IGNORE INTO project_tags (project_id, tag) VALUES (?1, ?2)",
-                params![row.project_id, trimmed],
-            )?;
-        }
-    }
-    Ok(())
+    let local = ObjectVersionRepo::current_tags(conn, id)?
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    // Legacy snapshots without tags supply no evidence of removal.
+    let base = base
+        .unwrap_or_default()
+        .into_iter()
+        .collect::<BTreeSet<_>>();
+    let merged = local
+        .union(&incoming)
+        .filter(|tag| !base.contains(*tag) || (local.contains(*tag) && incoming.contains(*tag)))
+        .cloned()
+        .collect();
+    ObjectVersionRepo::replace_tags(conn, id, &merged)
 }
 
 fn merge_or_record_project_conflict(
@@ -154,6 +199,7 @@ fn merge_or_record_project_conflict(
     ctx: &CommitContext,
     incoming: &ProjectRow,
     local_commit_id: &str,
+    tags: Option<Vec<String>>,
 ) -> StorageResult<u32> {
     let incoming_commit_id = &incoming.head_commit_id;
     let Some(base_commit_id) =
@@ -272,6 +318,11 @@ fn merge_or_record_project_conflict(
         );
     }
 
+    if let Some(tags) = tags {
+        let base =
+            ObjectVersionRepo::project_version_tags(conn, &incoming.project_id, &base_commit_id)?;
+        merge_tags(conn, &incoming.project_id, tags.into_iter().collect(), base)?;
+    }
     apply_merged_project(
         conn,
         ctx,

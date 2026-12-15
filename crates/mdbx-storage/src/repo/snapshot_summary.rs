@@ -96,7 +96,12 @@ impl SnapshotSummaryRepo {
             )));
         }
         let cursor = cursor.map(parse_cursor).transpose()?;
-        let mut stmt = conn.inner().prepare(
+        let seek = if cursor.is_some() {
+            "WHERE (created_at, snapshot_id) < (?2, ?3)"
+        } else {
+            ""
+        };
+        let mut stmt = conn.inner().prepare_cached(&format!(
             "SELECT length(CAST(snapshot_id AS BLOB)),
                     CASE WHEN length(CAST(snapshot_id AS BLOB)) <= ?1
                          THEN snapshot_id END,
@@ -114,11 +119,10 @@ impl SnapshotSummaryRepo {
                     CASE WHEN length(CAST(created_by_device_id AS BLOB)) <= ?1
                          THEN created_by_device_id END
              FROM snapshots
-             WHERE (?2 IS NULL OR created_at < ?2
-                    OR (created_at = ?2 AND snapshot_id < ?3))
+             {seek}
              ORDER BY created_at DESC, snapshot_id DESC
              LIMIT ?4",
-        )?;
+        ))?;
         let rows = stmt.query_map(
             rusqlite::params![
                 MAX_SNAPSHOT_SUMMARY_TEXT_BYTES as i64,
@@ -287,6 +291,27 @@ mod tests {
             conn,
             CommitContext::new("snapshot-summary-device".to_string()),
         )
+    }
+
+    #[test]
+    fn existing_vault_installs_snapshot_seek_index_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshots.mdbx");
+        let conn = VaultConnection::create(&path).unwrap();
+        initialize_vault(&conn, &VaultInitParams::default()).unwrap();
+        conn.inner()
+            .execute_batch("DROP INDEX IF EXISTS idx_snapshot_summary_seek")
+            .unwrap();
+        drop(conn);
+        let conn = VaultConnection::open(&path).unwrap();
+        let plan: String = conn.inner().query_row(
+            "EXPLAIN QUERY PLAN SELECT snapshot_id FROM snapshots
+             WHERE (created_at,snapshot_id) < (?1,?2) ORDER BY created_at DESC, snapshot_id DESC LIMIT 21",
+            ["2026", "id"], |row| row.get(3)).unwrap();
+        assert!(
+            plan.contains("SEARCH") && plan.contains("idx_snapshot_summary_seek"),
+            "{plan}"
+        );
     }
 
     #[test]
