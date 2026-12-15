@@ -123,6 +123,90 @@ fn diagnostics_summary_matches_storage_counts() {
 }
 
 #[test]
+fn grouped_history_keeps_retry_and_restore_receipts() {
+    let vault = ffi_test_vault();
+    let group = Uuid::new_v4().to_string();
+    let project_id = Uuid::new_v4().to_string();
+    let entry_id = Uuid::new_v4().to_string();
+    let save = |part, commands| {
+        vault
+            .execute_grouped_write_operation(group.clone(), part, "import".into(), commands)
+            .unwrap()
+    };
+    let commands = vec![
+        MdbxWriteCommand::CreateProject {
+            project_id: project_id.clone(),
+            title: "Private collection".into(),
+        },
+        MdbxWriteCommand::CreateEntry {
+            entry_id: entry_id.clone(),
+            project_id: project_id.clone(),
+            entry_type: "login".into(),
+            title: "Private title".into(),
+            payload_json: r#"{"password":"Private first"}"#.into(),
+        },
+    ];
+    let first = save(0, commands.clone());
+    let retry = save(0, commands);
+    assert!(retry.already_committed);
+    assert_eq!(retry.commit_id, first.commit_id);
+    let second = save(
+        1,
+        vec![MdbxWriteCommand::CreateEntry {
+            entry_id: Uuid::new_v4().to_string(),
+            project_id,
+            entry_type: "login".into(),
+            title: "Private second".into(),
+            payload_json: "{}".into(),
+        }],
+    );
+    let page = vault.list_history_groups(10, None).unwrap();
+    let item = &page.items[0];
+    assert_eq!(item.group_id, Some(group));
+    assert_eq!(item.commit_ids.len(), 2);
+    assert!(item.commit_ids.contains(&second.commit_id));
+    assert_eq!(item.object_count, 3);
+    assert!(!format!("{page:?}").contains("Private"));
+    let details = vault
+        .describe_commit(first.commit_id.clone(), conservative_ffi_device_context())
+        .unwrap();
+    assert_eq!(details.len(), 2);
+    assert!(details
+        .iter()
+        .all(|item| item.action == "create" && item.previous_commit.is_none()));
+    let head = {
+        let conn = vault.conn.lock().unwrap();
+        let mut e = EntryRepo::get_by_id(&conn, &entry_id).unwrap().unwrap();
+        e.title_ct = Some(b"Changed".to_vec());
+        EntryRepo::update(&conn, &CommitContext::new(vault.device_id.clone()), &e)
+            .unwrap()
+            .head_commit_id
+    };
+    let restore = || {
+        vault
+            .restore_entry_content(
+                entry_id.clone(),
+                first.commit_id.clone(),
+                head.clone(),
+                "restore-title".into(),
+                Some("title".into()),
+                conservative_ffi_device_context(),
+            )
+            .unwrap()
+    };
+    let restored = restore();
+    assert_eq!(restore(), restored);
+    assert_eq!(
+        vault
+            .list_object_history("entry".into(), entry_id, 10, None)
+            .unwrap()
+            .items
+            .len(),
+        3
+    );
+}
+
+#[test]
 fn managed_snapshot_and_commit_actions_round_trip_through_ffi() {
     let vault = ffi_test_vault();
     let entry_id = {
@@ -158,6 +242,32 @@ fn managed_snapshot_and_commit_actions_round_trip_through_ffi() {
     };
 
     let diff = vault.list_commit_diff(update_commit_id.clone()).unwrap();
+    let revisions = vault
+        .list_object_history("entry".into(), entry_id.clone(), 10, None)
+        .unwrap();
+    assert_eq!(revisions.items.len(), 2);
+    let detail = vault
+        .describe_commit(update_commit_id.clone(), conservative_ffi_device_context())
+        .unwrap();
+    assert_eq!(detail[0].changed_fields, ["title", "password"]);
+    assert_eq!(
+        detail[0].previous_commit.as_ref(),
+        Some(&revisions.items[1].commit_id)
+    );
+    let comparison = vault
+        .compare_entry_revisions(
+            entry_id.clone(),
+            revisions.items[1].commit_id.clone(),
+            update_commit_id.clone(),
+            conservative_ffi_device_context(),
+        )
+        .unwrap();
+    assert_eq!(comparison, detail[0].changed_fields);
+    assert!(!vault
+        .list_history_groups(10, None)
+        .unwrap()
+        .items
+        .is_empty());
     assert_eq!(diff.len(), 1);
     assert_eq!(diff[0].previous_title.as_deref(), Some("Before"));
     assert_eq!(diff[0].current_title.as_deref(), Some("After"));

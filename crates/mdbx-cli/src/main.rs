@@ -1,3 +1,5 @@
+mod history;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -196,6 +198,11 @@ enum Commands {
     },
     /// 解锁 vault（输入凭据以启用加密）
     Unlock,
+    /// 查看操作组、条目版本和字段差异，或恢复历史内容
+    History {
+        #[command(subcommand)]
+        action: history::HistoryAction,
+    },
     /// 管理项目分组
     Project {
         #[command(subcommand)]
@@ -700,6 +707,15 @@ fn run(cli: Cli) -> Result<(), String> {
             pin,
         } => cmd_init(&cli.vault, &tiga, password.as_deref(), pin.as_deref()),
         Commands::Unlock => cmd_unlock(&cli.vault, unlock),
+        Commands::History { action } => {
+            let conn = open_or_create_vault(&cli.vault, unlock)?;
+            let output = history::execute(&conn, action).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         Commands::Project { action } => {
             let mut conn = open_or_create_vault(&cli.vault, unlock)?;
             cmd_project(&mut conn, action)
@@ -3539,6 +3555,89 @@ mod tests {
     #[test]
     fn clap_command_tree_has_no_definition_conflicts() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn history_commands_show_redacted_changes_and_restore_one_field() {
+        let vault = TempVault::new();
+        let path = vault.path();
+        run(init_cli(&path)).unwrap();
+        let conn = open_unlocked(&path);
+        let project = ProjectRepo::create(&conn, &ctx(), "Private", None, None).unwrap();
+        let mut entry = EntryRepo::create(
+            &conn,
+            &ctx(),
+            &project.project_id,
+            EntryType::Login,
+            Some("Private title"),
+            &serde_json::json!({"password":"Private old"}),
+        )
+        .unwrap();
+        entry.payload_ct = br#"{"password":"Private new","notes":"Private note"}"#.to_vec();
+        let updated = EntryRepo::update(&conn, &ctx(), &entry).unwrap();
+        let id = entry.entry_id.as_str();
+        let source = entry.head_commit_id.as_str();
+        let head = updated.head_commit_id.as_str();
+        let command = |args: &[&str]| {
+            Cli::try_parse_from(["mdbx", "history"].into_iter().chain(args.iter().copied()))
+                .unwrap()
+                .command
+        };
+        let read = |args: &[&str]| {
+            let Commands::History { action } = command(args) else {
+                panic!("history route")
+            };
+            let output = history::execute(&conn, action).unwrap();
+            assert!(!output.to_string().contains("Private"));
+            output
+        };
+        assert_eq!(read(&["object", id])["items"][0]["commit_id"], head);
+        let activity = read(&["list"]);
+        assert_eq!(activity["items"][0]["object_count"], 1);
+        assert!(activity["items"][0]["activity_date"].is_string());
+        assert_eq!(
+            activity["items"][0]["commit_ids"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(
+            read(&["list", "--expanded"])["items"][0]["commit_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            read(&["show", head])[0]["changed_fields"],
+            read(&["diff", id, source, head])
+        );
+        assert_eq!(
+            read(&["diff", id, source, head]),
+            serde_json::json!(["password", "notes"])
+        );
+        drop(conn);
+        assert!(run(locked_cli(&path, command(&["list"]))).is_err());
+        run(cli(
+            &path,
+            command(&[
+                "restore",
+                id,
+                source,
+                "--expected-head",
+                head,
+                "--operation-id",
+                "cli-restore",
+                "--field",
+                "password",
+            ]),
+        ))
+        .unwrap();
+        let restored = EntryRepo::get_by_id(&open_unlocked(&path), id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&restored.payload_ct).unwrap(),
+            serde_json::json!({"password":"Private old", "notes":"Private note"})
+        );
     }
 
     #[test]

@@ -117,6 +117,10 @@ pub struct CommitContext {
 }
 
 impl CommitContext {
+    pub(super) fn is_collecting_operation(&self) -> bool {
+        self.active_operation.borrow().is_some()
+    }
+
     pub fn new(device_id: String) -> Self {
         Self {
             device_id,
@@ -559,6 +563,25 @@ impl CommitContext {
         changed_object_ids: &[String],
         parents: &[String],
     ) -> StorageResult<String> {
+        self.record_change(
+            conn,
+            commit_kind,
+            change_scope,
+            changed_object_ids,
+            parents,
+            "change",
+        )
+    }
+
+    pub(crate) fn record_change(
+        &self,
+        conn: &VaultConnection,
+        commit_kind: &str,
+        change_scope: &str,
+        changed_object_ids: &[String],
+        parents: &[String],
+        action: &str,
+    ) -> StorageResult<String> {
         if self.active_operation.borrow().is_some() {
             return self.create_coalesced_commit(
                 conn,
@@ -566,6 +589,7 @@ impl CommitContext {
                 change_scope,
                 changed_object_ids,
                 parents,
+                action,
             );
         }
         let changed_objects = changed_object_ids
@@ -573,7 +597,7 @@ impl CommitContext {
             .map(|object_id| CommitChange {
                 object_type: change_scope.to_string(),
                 object_id: object_id.clone(),
-                action: "change".to_string(),
+                action: action.to_string(),
                 fields: Vec::new(),
             })
             .collect();
@@ -596,6 +620,7 @@ impl CommitContext {
         change_scope: &str,
         changed_object_ids: &[String],
         parents: &[String],
+        action: &str,
     ) -> StorageResult<String> {
         Self::validate_commit_taxonomy(commit_kind, change_scope)?;
         let mut active = self
@@ -633,7 +658,7 @@ impl CommitContext {
                     CommitChange {
                         object_type: change_scope.to_string(),
                         object_id: object_id.clone(),
-                        action: "change".to_string(),
+                        action: action.to_string(),
                         fields: Vec::new(),
                     },
                 );

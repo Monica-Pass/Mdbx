@@ -599,6 +599,19 @@ fn write_operation_result(
 
 #[uniffi::export]
 impl MdbxVault {
+    /// Reuse the group UUID for all parts of one operation and the part number on retry.
+    pub fn execute_grouped_write_operation(
+        &self,
+        group_id: String,
+        part: u32,
+        operation_kind: String,
+        commands: Vec<MdbxWriteCommand>,
+    ) -> Result<MdbxWriteOperationResult, MdbxFfiError> {
+        let operation_id =
+            mdbx_storage::repo::history_group::grouped_operation_id(&group_id, part)?;
+        self.execute_write_operation(operation_id, operation_kind, commands)
+    }
+
     pub fn execute_write_operation(
         &self,
         operation_id: String,

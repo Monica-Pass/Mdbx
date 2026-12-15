@@ -198,6 +198,16 @@ Android 或其他客户端接入时，应通过 repo/storage API 处理 entry/pr
 
 Monica for Android 的当前接入样板见 `docs/android/README.zh-CN.md`。
 
+## 浏览历史与恢复条目
+
+解锁后，`mdbx history list` 按 UTC 日期、设备、分支和操作类型折叠单条保存。`--expanded` 展开每日记录。两种视图都保留每次实际写入的 `commit_ids`。`--limit` 限制每页读取的原始提交数，范围为 1 到 100。用 `--cursor` 传入返回的 `next_cursor` 继续读取。跨页的同组记录需要客户端合并，`object_count` 只在当前页内去重。
+
+- `history show <commit>` 列出对象、操作、版本可用性和变更字段名。未知内容以 `other` 或 `payload` 表示。
+- `history object <entry>` 列出该条目保留的版本。`history diff <entry> <from> <to>` 比较两个版本，输出字段名并隐藏字段值。
+- `history restore <entry> <source> --expected-head <current> --operation-id <uuid> --field password` 将指定版本的密码写成新提交。省略 `--field` 会恢复标题和内容。当前位置与策略由当前版本决定。提交前重新检查条目版本，原请求重试时复用同一个操作 ID。
+
+UniFFI 客户端可调用 `list_history_activity`、`list_history_groups`、`describe_commit`、`list_object_history`、`compare_entry_revisions` 和 `restore_entry_content`。批量命令优先通过一次 `execute_write_operation` 提交。分批时用 `execute_grouped_write_operation`，为同一次操作保存一个 UUID 和每批的独立序号，重试时复用原序号与原命令。每批单独提交，列表按组显示，已成功的批次可通过回执确认。
+
 ## 兼容性检查
 
 宣称完整支持前，客户端至少应该确认：
