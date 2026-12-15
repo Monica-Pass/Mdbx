@@ -1,28 +1,28 @@
-# MDBX2 Compatibility and Migration Specification
+# MDBX3 Compatibility and Migration Specification
 
-Version: `MDBX-2`
+Version: `MDBX-3`
 
-MDBX2 is the second MDBX format generation. It preserves the **4ever And 4ever** rule through ordered, additive, and transactional migration.
+The third file generation preserves **4ever And 4ever** through direct, transactional migration. This document keeps its original path for existing links.
 
 ## Compatibility Contract
 
-- MDBX2 implementations MUST read and upgrade `MDBX-1` and `MDBX-1-DRAFT` vaults.
+- MDBX3 MUST read and directly upgrade `MDBX-1`, `MDBX-1-DRAFT` and `MDBX-2`.
 - Migration MUST preserve stable IDs, ciphertext, commit history, object versions, tombstones, snapshots, key epochs, and attachment content.
 - A failed migration MUST leave the original format marker and data unchanged.
 - Schema migration MUST NOT implicitly rotate keys or re-encrypt the entire vault.
 - Unknown formats or critical extensions MUST prevent writable open.
 
-MDBX2 guarantees that the new reader understands the previous generation. Already released old binaries cannot safely write arbitrary future semantics; upgraded vaults therefore declare `min_writer_version = MDBX-2`.
+Older clients must not write upgraded files. The reader and writer floors below apply to the resulting vault, not to supported migration inputs.
 
-## MDBX2 Metadata
+## MDBX3 Metadata
 
 An upgraded vault records:
 
 ```text
-format_version      = MDBX-2
+format_version      = MDBX-3
 schema_version      = 17
-min_reader_version  = MDBX-1
-min_writer_version  = MDBX-2
+min_reader_version  = MDBX-3
+min_writer_version  = MDBX-3
 tiga_policy_version = 2
 ```
 
@@ -30,11 +30,11 @@ tiga_policy_version = 2
 
 ## Automatic Upgrade
 
-On writable open, MDBX2 reads format metadata, rejects unsupported critical extensions, starts an immediate transaction, applies additive schema changes, records the migration, validates the result, and updates `format_version` last. Reopening an upgraded vault is idempotent.
+On writable open, MDBX3 reads format metadata, rejects unsupported critical extensions, starts an immediate transaction, applies additive schema changes, records the migration, validates the result, and updates `format_version` last. Reopening an upgraded vault is idempotent.
 
 Tiga1 profiles are mapped to Tiga policy version 2 in the same transaction. Existing weaker project or entry profiles become deterministic remediation exceptions. An unlock configuration that does not yet satisfy the new profile is marked `remediation-required`; migration never rewrites KDF parameters or wrapped vault-key bytes and does not deny access solely because remediation is pending.
 
-Early MDBX2 vaults with schema versions 2 or 3 upgrade in place to schema version 4 without changing the `MDBX-2` format marker. Schema 4 adds operation-level commit metadata and atomic per-device sequence state while retaining the original `commits` table and DAG as the MDBX1-compatible projection. Schema 4 vaults then upgrade additively to schema 5, which adds nullable Tiga audit correlation and policy-evidence fields. Existing audit rows remain valid with null values. Schema 5 vaults upgrade additively to schema 6, which adds a nullable `commit_operations.branch_id` and its lookup index. Existing operation rows retain a null branch ID because their V1 request hashes and integrity tags authenticate only `branch_name`.
+Early MDBX2 vaults with schema versions 2 or 3 upgrade in place to schema version 4 as part of the migration to `MDBX-3`. Schema 4 adds operation-level commit metadata and atomic per-device sequence state while retaining the original `commits` table and DAG as the MDBX1-compatible projection. Schema 4 vaults then upgrade additively to schema 5, which adds nullable Tiga audit correlation and policy-evidence fields. Existing audit rows remain valid with null values. Schema 5 vaults upgrade additively to schema 6, which adds a nullable `commit_operations.branch_id` and its lookup index. Existing operation rows retain a null branch ID because their V1 request hashes and integrity tags authenticate only `branch_name`.
 
 Schemas 6 through 11 continue as ordered additive migrations. Schema 7 adds generic relations, labels, and assignments; schema 8 adds tombstone delete proof and device acknowledgements; schema 9 adds permanent purge receipts; schema 10 adds Attachment Tiga scopes; schema 11 adds one-to-one Collection Profiles. These migrations preserve the physical `projects` and `entries` tables and the legacy public interfaces.
 
@@ -90,7 +90,7 @@ and checks per-peer monotonic generation and inventory anchors. Clients retain
 the last verified remote value outside the vault; local and remote root hashes
 are not required to match because inventory order can differ across replicas.
 
-MDBX3 identifies the runtime. Its migrator upgrades `MDBX-1-DRAFT` and `MDBX-1` to `MDBX-2` and applies the required schema steps in order. `min_reader_version` is a format floor. Actual reading also requires support for critical extensions and encryption. Downgrade writing to v1 is outside the upgrade guarantee. See the [runtime manifest](../crates/mdbx-ffi/src/runtime_facade.rs).
+New vaults use `MDBX-3`. After read-only inspection, consent and a verified original-format backup, use the appropriate `open_vault*` with the original unlock method. MDBX1, draft and MDBX2 upgrade directly. Sealed MDBX2 requires a verified unlock; path-only `upgrade_vault` cannot reseal it. Earlier unsealed vaults may migrate before authentication. Recheck the format, schema and vault ID. Sealed MDBX2 upgrades recheck the original header and any established state root inside a write transaction, then change the format and reseal. Failures roll back.
 
 ### Release Golden Vault and Old Reader Boundary
 
@@ -98,7 +98,7 @@ The repository freezes both `crates/mdbx-storage/test-data/mdbx1-release-1.0.mdb
 
 The shared migration regression runs against both exact byte sequences, verifies that inspection is read-only, upgrades schema 1 to the current schema, unlocks with the original MDBX1 credential, and compares the legacy commit and object-version identities before and after. It also verifies project metadata, entry payload, project tags, inline attachment bytes, snapshot identity, and repeated-upgrade idempotence.
 
-As an additional release-binary observation, the `MDBX1.0` CLI successfully listed the project and entry from a copy already upgraded by the current reader. This demonstrates that the MDBX1 physical projection remains readable. It does not make the old binary a safe MDBX2 writer: old code does not enforce `min_writer_version`, cannot preserve future semantics, and MUST NOT be used for writes once the vault declares `min_writer_version = MDBX-2`.
+The historical MDBX1.0 CLI read test used an MDBX2 copy. It establishes no permission or ability to read or write MDBX3 files.
 
 ### Bounded Navigation Compatibility
 
@@ -201,7 +201,7 @@ Synchronization compares branch IDs when both peers provide them. If either peer
 
 The compatibility path `VaultConnection::open` continues to upgrade automatically so simple callers remain generation-compatible. A client that needs consent, backup, and progress orchestration first calls the read-only `mdbx_storage::migration::inspect_migration_path` or UniFFI `inspect_vault_migration`. When upgrade is required, it next calls `BackupService::create_portable_copy_path` or UniFFI `create_portable_backup`. Only after backup publication and consent does it call explicit upgrade. The inspection result reports the current format/schema, minimum reader/writer generations, whether an upgrade is required, and whether critical extensions are unknown.
 
-After the client has obtained consent and completed its backup workflow, it can call `mdbx_storage::migration::upgrade_path` (or UniFFI `upgrade_vault`). The same storage-core transactional migrator performs the conversion. Clients own prompts and progress, never a second MDBX1 field-mapping implementation. Open and explicit upgrade repeat the read-only identity preflight before acquiring a writable handle; missing paths, uninitialized SQLite databases, and unknown critical extensions are rejected without modification.
+After consent and backup, use verified open for sealed MDBX2. For unsealed inputs clients may also call `mdbx_storage::migration::upgrade_path` (or UniFFI `upgrade_vault`). The same storage-core transactional migrator performs the conversion. Clients own prompts and progress, never a second MDBX1 field-mapping implementation. Open and explicit upgrade repeat the read-only identity preflight before acquiring a writable handle; missing paths, uninitialized SQLite databases, and unknown critical extensions are rejected without modification.
 
 ### Client Operation Write API
 

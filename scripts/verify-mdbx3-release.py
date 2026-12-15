@@ -198,8 +198,8 @@ def verify(root: Path, abi_baseline_path: Path, requested_readelf: Path | None) 
     runtime = manifest.get("runtime", {})
     required_runtime = {
         "runtime_name": "MDBX3",
-        "storage_format": "MDBX-2",
-        "writable_storage_format": "MDBX-2",
+        "storage_format": "MDBX-3",
+        "writable_storage_format": "MDBX-3",
         "current_schema_version": 17,
         "ffi_namespace": "mdbx_ffi",
         "native_library_name": "mdbx_ffi",
@@ -321,7 +321,7 @@ def verify(root: Path, abi_baseline_path: Path, requested_readelf: Path | None) 
         "profile": "mdbx3-release-gate-v1",
         "status": "ready",
         "runtime": "MDBX3",
-        "storage_format": "MDBX-2",
+        "storage_format": "MDBX-3",
         "verified_symbols": 535,
         "verified_checksums": 237,
         "uniffi_contract_version": 30,

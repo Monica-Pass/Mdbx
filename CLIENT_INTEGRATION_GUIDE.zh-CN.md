@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 1. 确认产物 | `mdbx_runtime_manifest()`、`mdbx_build_capability_manifest()` | 记录运行库、格式、schema、ABI 及编译能力。旧绑定可能缺少新增函数。核对生成绑定和加载的库后再启用具体功能 |
 | 2. 新建或检查 | 新路径调用 `create_vault(path, password, device_id)`，已有文件先 `inspect_vault_migration(path)` | 新建返回已解锁句柄。已有文件未初始化、格式未知、schema 超前或关键扩展未知时保留原件并停止。设备 ID 在同一安装内稳定，不同设备独立 |
-| 3. 升级或打开 | 需要升级时确认并 `create_portable_backup(source_path, destination)`，检查备份成功后 `upgrade_vault(path)`，再 `open_vault(path, password, device_id)` | 复查目标格式、schema 和 `info().vault_id`。可写打开在口令验证前就可能迁移。只读预检用 inspect。备份、认证或升级失败时保留原文件和恢复材料 |
+| 3. 升级或打开 | 需要升级时先确认并 `create_portable_backup(source_path, destination)`，核验备份后用原方式 `open_vault*` | 已认证的 MDBX2 需验证解锁才能升至 `MDBX-3`；更早的库可能在验证口令前迁移。复查格式、schema 和 `info().vault_id` |
 | 4. 发现与分页 | 注册所用 Extension Profile，声明真实能力。`list_collection_summaries(50, None)` → `list_object_summaries(collection_id, None, 50, None)` | 用 `next_cursor` 继续同一查询，终止于 `None`。标题仍属敏感内容。未知类型可保留并展示有限元数据，编辑须由能无损写回的 Adapter 执行 |
 | 5. 查看详情 | `reveal_object_with_device_context(object_id, device)` | 检查 `authorization` 并执行全部约束，获准且 `object` 存在才展示。重新认证后重新请求。复制、导出和附件使用各自的操作授权 |
 | 6. 保存与重开 | 准备操作身份 → `execute_write_operation(operation_id, operation_kind, commands)` → 检查回执 → 重新读取摘要 | 新对象沿用请求中的稳定 ID。重开后检查对象、标题、类型、位置、版本和已授权的正文。锁定或切库时撤销展示，释放拥有的句柄并丢弃过期返回值 |
@@ -733,7 +733,7 @@ causal validation error 时，应把该同步输入报告为无效，不能改�
 
 客户端可以负责迁移提示、升级前备份、进度和整改 UI，但格式转换必须调用 storage core。不得在 Android、iOS、桌面端分别实现一套 MDBX1 字段迁移。
 
-客户端应先用 `inspect_migration_path` 或 UniFFI 的 `inspect_vault_migration` 做只读迁移检查。需要升级时，通过 `BackupService::create_portable_copy_path` 或 UniFFI 的 `create_portable_backup` 创建精确迁移前归档。备份发布且取得确认后，再调用 `upgrade_path` 或 UniFFI 的 `upgrade_vault`；两者都会委托同一个 storage-core 事务迁移器。`VaultConnection::open` 仍保留自动升级兼容路径，供简单调用方使用。
+新建库只写 `MDBX-3`。只读检查、确认并核验原格式备份后，用原解锁方式调用对应的 `open_vault*`。MDBX1、草稿版和 MDBX2 均可直接升级。已认证的 MDBX2 必须验证解锁后才能重新认证文件头，仅传路径的 `upgrade_vault` 不能执行这一步。更早的未认证库可能在验证凭据前迁移。完成后复查格式、schema 和库 ID。
 
 只读备份复制密文与现有解锁方式，不解密业务记录，因此无需用户凭据。结果保留源格式代际，并包含已经提交的 WAL 页面。外部 Blob 需单独清点、复制并验证引用和内容。需要保留 MDBX1 归档时，客户端必须在该步骤完成前避免调用自动 open。
 

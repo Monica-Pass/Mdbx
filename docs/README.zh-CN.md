@@ -15,7 +15,7 @@
 
 ## 版本与适用范围
 
-**4ever And 4ever，4ever Monica**。新实现负责读取、保留并升级历史数据。遇到未知关键语义时停止写入，保留原件、密文和恢复材料。MDBX3 是运行库，当前写入格式为 `MDBX-2`。格式升级、内部 schema、Tiga 策略、业务 payload、同步协议和 UniFFI ABI 各自演进。具体版本取自目标构建和库检查结果。[运行库清单](../crates/mdbx-ffi/src/runtime_facade.rs)
+**4ever And 4ever，4ever Monica**。新实现负责读取、保留并升级历史数据。遇到未知关键语义时停止写入，保留原件、密文和恢复材料。MDBX3 是运行库，当前写入格式为 `MDBX-3`，可直接升级 MDBX1 和 MDBX2。格式升级、内部 schema、Tiga 策略、业务 payload、同步协议和 UniFFI ABI 各自演进。具体版本取自目标构建和库检查结果。[运行库清单](../crates/mdbx-ffi/src/runtime_facade.rs)
 
 [00 维护规则](00-agent-rules.zh-CN.md)说明如何处理冲突。01、02 保留初代产品和格式背景，后续补充条款按其标注的版本使用。03 的基础三档和 Glitter 专项契约各有适用范围。09 约束现行升级。API 可调用性由对应版本的导出、生成绑定及加载验证共同确定。发现实现与数据保护要求有差异时，保留失败样例并缩小可用范围。
 

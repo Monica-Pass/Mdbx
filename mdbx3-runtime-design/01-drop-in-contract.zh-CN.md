@@ -51,8 +51,8 @@ MDBX3 完整兼容构建必须满足：
 MDBX3 Runtime 必须：
 
 1. 读取 `MDBX-1`、`MDBX-1-DRAFT` 和所有已发布 MDBX2 schema。
-2. 对 MDBX1 系列继续执行 `MDBX-1 -> MDBX-2` 顺序迁移。
-3. 保持 `format_version = MDBX-2`。
+2. 支持 MDBX1、MDBX1-DRAFT 和 MDBX2 直接升级到 MDBX3；已认证的 MDBX2 在原方式解锁后升级。
+3. 新建及升级后统一写入 `format_version = MDBX-3`，只读备份保留原格式。
 4. 保持 MDBX2 的稳定 ID、commit DAG、object version、tombstone、snapshot、key epoch、附件和 header authentication。
 5. 保持未知非关键扩展和同步扩展，不解释未知 payload。
 6. 遇到未知关键扩展时拒绝写入。

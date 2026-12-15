@@ -2,12 +2,12 @@
 
 ## 1. 名称边界
 
-`MDBX3` 表示运行库主版本。`MDBX-2` 表示 vault 文件格式。两个名称必须分别出现在版本报告中：
+`MDBX3` 表示运行库主版本。新建和升级后的 vault 文件格式为 `MDBX-3`。早期运行库曾写入 `MDBX-2`，因此两个字段须独立报告：
 
 ```text
 runtime_name      = MDBX3
 runtime_version   = 3.x.y
-storage_format    = MDBX-2
+storage_format    = MDBX-3
 schema_version    = <current schema>
 ffi_abi_profile   = mdbx-ffi-abi-v1
 ```
@@ -84,7 +84,7 @@ WASM 与 SO 可以共享核心 Rust crate、文件格式和同步协议，发布
 
 ## 8. 版本提升条件
 
-只有以下变化足以考虑新的 `MDBX-3` 文件格式：
+当前写入代际已统一为 `MDBX-3`，schema 仍为 17，既有条目、附件和提交不因代际变化而重写。未来考虑新格式时应评估：
 
 1. 新安全不变量无法由 MDBX2 的附加表、扩展字段或 envelope 表达。
 2. commit identity、对象身份或因果语义需要改变。

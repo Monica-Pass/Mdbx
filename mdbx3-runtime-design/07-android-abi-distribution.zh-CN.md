@@ -65,7 +65,7 @@ F-Droid 或直接分发 APK 时，推荐构建三个 ABI APK variant。每个 va
 2. 全量包恰好包含三个 ABI 的 SO。
 3. ELF machine 与 `arm64-v8a`、`armeabi-v7a`、`x86_64` 目录一致。
 4. ZIP 内 SO、独立 SO 和正式 artifact report 的长度与 SHA-256 一致。
-5. runtime manifest 仍声明 MDBX3、MDBX-2 和 `libmdbx_ffi.so`。
+5. 新构建的 runtime manifest 声明 MDBX3、`MDBX-3` 和 `libmdbx_ffi.so`，可读格式包含 `MDBX-2`。
 6. ABI report 与 release gate 仍证明 535 个冻结符号、237 个 checksum 和 UniFFI contract 30。
 7. 所有薄包携带同一组不可变 release reports 和源码 commit。
 

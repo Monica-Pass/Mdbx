@@ -64,7 +64,7 @@ peer session.
 
 The top-level `mdbx_runtime_manifest` function also works without opening a
 vault. Its independent `MdbxRuntimeManifest` reports the MDBX3 Runtime version,
-the `MDBX-2` write format, current schema, readable legacy formats,
+the `MDBX-3` write format, current schema, readable legacy formats,
 `mdbx-ffi-abi-v1`, the `mdbx_ffi` namespace, and the Android
 `libmdbx_ffi.so` filename. This is an additive interface; existing MDBX2
 bindings and `MdbxBuildCapabilityManifest` remain unchanged.
@@ -171,9 +171,9 @@ Successful connection-backed authorization renews the session idle timestamp wit
 
 Power remediation is available through `setup_password_security_key_unlock`, `list_unlock_methods`, and `remove_unlock_method`. After removing weaker standalone fallbacks, reopen with `open_vault_with_password_security_key` so the active session carries both factors.
 
-Use `inspect_vault_migration` before opening when the client needs upgrade consent, backup, or progress UI. After consent, call `upgrade_vault`; the deterministic field conversion remains entirely inside `mdbx-storage`. The ordinary `open_vault` functions retain automatic upgrade for compatibility-oriented callers.
+New vaults use `MDBX-3`. After read-only inspection, consent and a verified original-format backup, use the appropriate `open_vault*` with the original unlock method. MDBX1, draft and MDBX2 upgrade directly. Sealed MDBX2 requires a verified unlock; path-only `upgrade_vault` cannot reseal it. Earlier unsealed vaults may migrate before authentication. Recheck the format, schema and vault ID.
 
-For client-controlled migration, call top-level `create_portable_backup(source_path, destination)` after `inspect_vault_migration` and before `upgrade_vault`. It opens the source read-only, requires no unlock credentials, retains MDBX1 or MDBX2 metadata, includes committed WAL pages, and leaves the persistent source database and WAL bytes unchanged.
+For client-controlled migration, call top-level `create_portable_backup(source_path, destination)` after `inspect_vault_migration` and before writable open or explicit upgrade. It opens the source read-only, requires no unlock credentials, retains the original format, includes committed WAL pages, and leaves the persistent source database and WAL bytes unchanged.
 
 Call `MdbxVault.create_backup(destination)` for an already open vault. Both interfaces verify integrity and MDBX identity and publish one file without replacing an existing destination, `-wal`, or `-shm` artifact. The backup retains the source unlock methods and reopens with the same credentials. It is separate from a vault-internal snapshot and a sync bundle; clients must not copy only the SQLite main file while WAL is active.
 

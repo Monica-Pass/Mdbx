@@ -3,7 +3,7 @@ use uuid::Uuid;
 use crate::commit_integrity::{compute_commit_integrity_tag, CommitIntegrityInput};
 use crate::connection::VaultConnection;
 use crate::error::{StorageError, StorageResult};
-use crate::migration::{CURRENT_SCHEMA_VERSION, FORMAT_V1, FORMAT_V2};
+use crate::migration::{CURRENT_SCHEMA_VERSION, FORMAT_V3};
 
 pub const INIT_KEY_EPOCH_PROFILE_ID: &str = "mdbx-init-marker-v1";
 
@@ -96,15 +96,14 @@ pub fn initialize_vault_with_device_context(
             "INSERT INTO vault_meta (vault_id, format_version, created_at, updated_at,
              default_tiga_mode, active_key_epoch_id, compat_flags, critical_extensions,
              schema_version, min_reader_version, min_writer_version)
-             VALUES (?1, ?2, ?3, ?3, ?4, ?5, '', '', ?6, ?7, ?2)",
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, '', '', ?6, ?2, ?2)",
             rusqlite::params![
                 vault_id,
-                FORMAT_V2,
+                FORMAT_V3,
                 now,
                 params.default_tiga_mode,
                 key_epoch_id,
                 CURRENT_SCHEMA_VERSION,
-                FORMAT_V1,
             ],
         )?;
 
@@ -256,7 +255,7 @@ mod tests {
                 .unwrap();
 
         assert_eq!(vault_id, result.vault_id);
-        assert_eq!(format_version, FORMAT_V2);
+        assert_eq!(format_version, FORMAT_V3);
         assert_eq!(tiga_mode, "power");
         assert_eq!(key_epoch_id, result.key_epoch_id);
     }

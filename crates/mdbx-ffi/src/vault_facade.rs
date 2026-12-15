@@ -70,8 +70,9 @@ pub fn create_portable_backup(
 }
 
 /// Explicitly run the storage-core migration after the client has inspected,
-/// backed up, and obtained user consent. The compatibility `open_vault` path
-/// remains automatic for callers that do not need this orchestration.
+/// backed up, and obtained user consent. For sealed MDBX-2 files use the
+/// appropriate `open_vault*` instead: the original unlock method is required
+/// to verify and reseal the header. A path-only call cannot do that.
 #[uniffi::export]
 pub fn upgrade_vault(path: String) -> Result<MdbxMigrationInfo, MdbxFfiError> {
     upgrade_path(Path::new(&path))?;

@@ -6,9 +6,9 @@
 
 MDBX 是 Monica 的本地优先高级加密数据库核心。它为经过认证和版本化的 Collection、ObjectRecord 与二进制内容提供长期存储、类 Git 逻辑历史、同步冲突处理、快照恢复和 Tiga 安全策略。密码管理、网页收藏、邮件、Steam `mafile` 等属于可裁剪的领域 Adapter。
 
-当前格式代际为 **MDBX2**，存储值为 `MDBX-2`。MDBX2 可自动、事务性地升级 `MDBX-1` 与 `MDBX-1-DRAFT` vault；兼容契约见 `docs/09-mdbx2-compatibility.zh-CN.md`。
+当前新建和升级后的文件统一为 **MDBX3**（`MDBX-3`，schema 17）。`MDBX-1`、`MDBX-1-DRAFT` 和 `MDBX-2` 可直接升级，无需中间客户端。见[兼容与迁移规范](docs/09-mdbx2-compatibility.zh-CN.md)。
 
-本修订的 MDBX3 Runtime 预发布版本为 `3.0.0-alpha.1`。它继续写入 `MDBX-2`，并保留 `mdbx_ffi` namespace 与 Android `libmdbx_ffi.so` 文件名。客户端可通过新增的 `mdbx_runtime_manifest` 查询运行库、schema 和 ABI 身份；原有 bindings 与 build capability 接口保持不变。
+本修订的 MDBX3 Runtime 预发布版本为 `3.0.0-alpha.1`。它写入 `MDBX-3`，并保留 `mdbx_ffi` namespace 与 Android `libmdbx_ffi.so` 文件名。客户端可通过新增的 `mdbx_runtime_manifest` 查询运行库、schema 和 ABI 身份；原有 bindings 与 build capability 接口保持不变。
 
 Android 的单个 ELF SO 不能跨 ARM32、ARM64 和 x86_64 运行。MDBX3 正式构建会同时生成三个按 ABI 分发的薄包和一个兼容全量包；F-Droid/直接 APK 应使用多 APK variant，使每台设备只安装一个 SO。设计与资产结构见 `mdbx3-runtime-design/07-android-abi-distribution.zh-CN.md`。
 
@@ -130,7 +130,7 @@ cargo check -p mdbx-ffi --no-default-features
 
 当前 Rust storage core 已验证的关键能力：
 
-- MDBX-1 / MDBX-1-DRAFT 在可写打开时自动升级为 MDBX-2；迁移幂等，未知 critical extension 会拒绝写入。
+- 先只读检查并保留原格式备份。已认证的 MDBX2 在原凭据解锁并验证通过后升级；重复打开不会重复迁移。未知关键扩展阻止写入。
 - Tiga2 将 Sky/Multi/Power 展开为版本化运行时策略，覆盖会话、显示、剪贴板、导出、附件、恢复、设备保证和审计。
 - Tiga2 策略覆盖默认只能加强；精确降级例外、授权决定和审计事件进入同步，冲突采用更严格结果。
 - 可写打开按迁移链升级到目标 schema。本修订为 17，接入时读取 `mdbx_runtime_manifest().current_schema_version`。旧弱覆盖与不合规解锁配置进入整改状态，不会突然锁死用户。

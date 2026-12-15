@@ -1,4 +1,4 @@
-# Android 接入 MDBX3 Runtime 与 MDBX-2 存储
+# Android 接入 MDBX3 Runtime 与 MDBX-3 存储
 
 维护 Monica 时先读[版本差异、调用路径和可编译 Kotlin 示例](README.zh-CN.md)。本文按上游 [UniFFI 源码](../../crates/mdbx-ffi/src/)说明接口。签名片段用于查阅，省略号表示省略参数。以目标版本生成的 Kotlin 声明为准。新增接口的集成需要对应源码、绑定、原生产物及应用验收。
 
@@ -16,9 +16,9 @@ key epoch、Tiga 安全策略、格式迁移。这些不变量无法在 Kotlin �
 
 ### 1.3 打开 vault 会自动升级格式
 
-`VaultConnection::open` 内部先做 preflight，再执行 `upgrade_to_latest`。
-也就是说，**只要调用 `open_vault`，MDBX1 vault 就会被就地升级为 MDBX2**，
-升级后 `min_writer_version = MDBX-2`，旧版 MDBX1 客户端必须停止写入该文件。旧程序可能缺少该检查，应用需避免把升级后的文件交回旧写入器。
+这里描述本仓库的新版核心。接入前检查打包产物实际返回的 `writable_storage_format`，旧版 MDBX3 运行库可能仍写 `MDBX-2`。
+新建库只写 `MDBX-3`。只读检查、确认并核验原格式备份后，用原解锁方式调用对应的 `open_vault*`。MDBX1、草稿版和 MDBX2 均可直接升级。已认证的 MDBX2 必须验证解锁后才能重新认证文件头，仅传路径的 `upgrade_vault` 不能执行这一步。更早的未认证库可能在验证凭据前迁移。完成后复查格式、schema 和库 ID。
+升级后 `min_writer_version = MDBX-3`，不可交回旧客户端写入。
 
 这是一条 **单向边界**。如果你的产品需要"用户确认后再升级"，必须走第 4 节的
 受控迁移流程，而不是直接调用 `open_vault`。
@@ -180,9 +180,9 @@ inspectVaultMigration(path)
                 │
                 ├─► 用户确认后：createPortableBackup(path, backupPath)
                 │
-                ├─► upgradeVault(path)
+                ├─► 核验原格式备份及库身份
                 │
-                └─► openVault(path, password, deviceId)
+                └─► 用原解锁方式打开，例如 openVault(path, password, deviceId)，然后复查格式
 ```
 
 确认前只执行检查。`openVault` 先打开数据库，再验证口令，认证失败也可能已经完成格式迁移。未知格式、超前 schema 或关键扩展应停止写入。旧客户端能否读取还取决于其扩展和加密能力。

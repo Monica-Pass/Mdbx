@@ -176,7 +176,7 @@ try {
     $index = [ordered]@{
         profile             = 'mdbx3-android-abi-split-v1'
         runtime             = 'MDBX3'
-        storage_format      = 'MDBX-2'
+        storage_format      = 'MDBX-3'
         library_name        = $LibraryName
         selection           = 'install exactly one ABI package per Android process'
         universal_package   = [ordered]@{

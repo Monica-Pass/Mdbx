@@ -121,7 +121,7 @@ impl VaultConnection {
         crate::migration::preflight_existing_vault(path)?;
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         Self::apply_connection_pragmas(&conn)?;
-        crate::migration::upgrade_to_latest(&conn)?;
+        crate::migration::prepare_for_open(&conn, true)?;
         Self::apply_persistent_pragmas(&conn)?;
         Self::prepare_local_indexes(&conn)?;
         Ok(Self {

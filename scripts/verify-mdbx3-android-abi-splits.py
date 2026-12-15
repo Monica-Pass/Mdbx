@@ -88,10 +88,10 @@ def validate_release_reports(
     runtime = manifest.get("runtime", {})
     if (
         runtime.get("runtime_name") != "MDBX3"
-        or runtime.get("storage_format") != "MDBX-2"
+        or runtime.get("storage_format") != "MDBX-3"
         or runtime.get("android_shared_object_name") != LIBRARY_NAME
     ):
-        raise ValueError("packaged runtime manifest is not MDBX3/MDBX-2 compatible")
+        raise ValueError("packaged runtime manifest is not MDBX3/MDBX-3 compatible")
     if abi_report.get("status") != "compatible" or gate.get("status") != "ready":
         raise ValueError("packaged ABI or release report is not ready")
     if gate.get("verified_symbols") != 535 or gate.get("verified_checksums") != 237:
@@ -223,7 +223,7 @@ def verify(root: Path) -> dict:
     index = load_json(root / "mdbx3-android-abi-index.json")
     if index.get("profile") != "mdbx3-android-abi-split-v1":
         raise ValueError("unexpected ABI split profile")
-    if index.get("runtime") != "MDBX3" or index.get("storage_format") != "MDBX-2":
+    if index.get("runtime") != "MDBX3" or index.get("storage_format") != "MDBX-3":
         raise ValueError("ABI split runtime/storage identity is invalid")
     if index.get("library_name") != LIBRARY_NAME:
         raise ValueError("ABI split library basename is invalid")
@@ -254,7 +254,7 @@ def verify(root: Path) -> dict:
         "profile": "mdbx3-android-abi-split-v1",
         "status": "ready",
         "runtime": "MDBX3",
-        "storage_format": "MDBX-2",
+        "storage_format": "MDBX-3",
         "thin_packages": thin,
         "universal_package": universal,
     }

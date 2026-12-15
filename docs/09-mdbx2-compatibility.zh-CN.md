@@ -1,18 +1,18 @@
-# MDBX2 兼容与迁移规范
+# MDBX3 兼容与迁移规范
 
-版本：`MDBX-2`
+版本：`MDBX-3`
 
-本文定义第二代 MDBX（产品名 `MDBX2`）对上一代 vault 的兼容、自动升级和写入安全规则。
+本文定义新建、旧库直升与写入兼容规则。文档路径保留原名，方便既有链接继续使用。
 
 ## 1. 兼容承诺
 
-- MDBX2 实现 MUST 读取并升级 `MDBX-1`。
-- MDBX2 实现 MUST 读取并升级历史测试格式 `MDBX-1-DRAFT`。
+- MDBX3 实现 MUST 直接读取并升级 `MDBX-1` 和 `MDBX-2`。
+- MDBX3 实现 MUST 读取并升级历史测试格式 `MDBX-1-DRAFT`。
 - 升级 MUST 保留稳定 ID、密文、commit DAG、object version、tombstone、snapshot、key epoch 和附件内容。
 - 升级失败 MUST 保持原 vault 的 `format_version` 和数据不变。
 - schema 迁移 MUST NOT 隐式执行 key rotation 或全库重新加密。
 
-这里的“兼容上一代”首先保证新实现读取旧数据。已经发布的旧二进制无法理解未来关键语义，因此不能承诺它们可以安全写入任意 MDBX2 vault。
+这里的“兼容上一代”首先保证新实现读取旧数据。已经发布的旧二进制无法理解未来关键语义，因此不能承诺它们可以安全写入任意 MDBX3 vault。
 
 ## 2. 版本字段
 
@@ -25,21 +25,21 @@ MDBX2 在 `vault_meta` 中增加：
 - `min_writer_version`
   - 可以安全写入当前 vault 的最低格式代际。
 
-MDBX-1 自动升级后使用：
+新建和升级后的普通库使用：
 
 ```text
-format_version    = MDBX-2
+format_version    = MDBX-3
 schema_version    = 17
-min_reader_version = MDBX-1
-min_writer_version = MDBX-2
+min_reader_version = MDBX-3
+min_writer_version = MDBX-3
 tiga_policy_version = 2
 ```
 
-这表示 MDBX2 仍保持 MDBX-1 的可读结构，但只有理解 MDBX2 写入不变量的实现才能继续写入。
+这里声明的是升级后文件的读写下限。新版可以直接升级旧文件；旧客户端不得写入新文件。
 
 ## 3. 自动升级流程
 
-可写打开 MDBX-1 vault 时，MDBX2 MUST：
+可写打开 MDBX-1 vault 时，MDBX3 MUST：
 
 1. 读取 `format_version` 和 `critical_extensions`。
 2. 遇到未知格式或未知关键扩展时拒绝可写打开。
@@ -49,15 +49,15 @@ tiga_policy_version = 2
 6. 评估旧解锁配置；不满足新策略时标记 `remediation-required`，不得拒绝用户打开。
 7. 记录唯一 migration ID。
 8. 完成全部结构和数据验证。
-9. 最后更新 `format_version = MDBX-2`。
+9. 更新 `format_version = MDBX-3` 并复核结构。
 10. 提交事务。
 
 升级器 MUST 幂等。重复打开已经升级的 vault 不得重复迁移或改变用户数据。
 
-MDBX3 是运行库版本，仍由同一个迁移器把 `MDBX-1-DRAFT` 和 `MDBX-1` 升级到 `MDBX-2`，并按顺序执行适用的 schema 迁移。`min_reader_version` 表示格式读取下限。实际可读性还受关键扩展和加密能力约束。升级后的写入以当前格式为准，兼容承诺不要求提供 v2 → v1 降级写入。参见[运行库清单](../crates/mdbx-ffi/src/runtime_facade.rs)。
+新建库只写 `MDBX-3`。只读检查、确认并核验原格式备份后，用原解锁方式调用对应的 `open_vault*`。MDBX1、草稿版和 MDBX2 均可直接升级。已认证的 MDBX2 必须验证解锁后才能重新认证文件头，仅传路径的 `upgrade_vault` 不能执行这一步。更早的未认证库可能在验证凭据前迁移。完成后复查格式、schema 和库 ID。 已认证的 MDBX2 在同一写事务内复查原文件头和已启用的状态根，更新格式并重新封签。失败则回滚。参见[运行库清单](../crates/mdbx-ffi/src/runtime_facade.rs)。
 
-早期 schema 2 或 schema 3 的 MDBX2 vault 会原地升级到 schema 4，不改变 `MDBX-2`
-格式标记。schema 4 增加 operation-level commit 元数据和设备原子序列状态，同时继续保留旧
+较早的 MDBX2 依次应用所需的结构变更，最终写入 `MDBX-3`。以下记录各次结构演进。
+schema 4 增加 operation-level commit 元数据和设备原子序列状态，同时继续保留旧
 `commits` 表与 DAG 作为 MDBX1 兼容投影。schema 4 随后以增量迁移升级到 schema 5，增加可空的
 Tiga 审计关联与策略证据字段；旧审计记录继续以空值读取。
 
@@ -76,7 +76,7 @@ schema 16 为 `vault_meta` 增加 `header_integrity_profile` 和
 原密文、unlock wrapper 与身份不变，header 先进入 `pending`；使用原凭据首次成功
 解锁后，以 vault integrity subkey 建立 HMAC。此后受保护字段的合法 mutation 必须在
 同一事务重新封签，直接篡改会进入 `invalidated` 或产生 tag mismatch。该 additive
-字段不把 MDBX1 reader 变成 MDBX2 writer，`min_writer_version = MDBX-2` 边界不变。
+字段并不授予旧 reader 新的写入能力。当前写入下限为 `MDBX-3`。
 
 schema 17 增加经过认证的 `snapshot_lifecycle` companion table，但不改变 MDBX1
 六列 `snapshots` 表，也不重写任何旧 snapshot 行。没有 lifecycle 行的 snapshot 永久
@@ -115,7 +115,7 @@ root hash 相等。
 
 共享迁移回归会分别复制两组原始字节，确认 inspection 不修改文件，再执行 schema 1 到当前 schema 的升级；随后使用原 MDBX1 凭据解锁，逐项验证 project metadata、entry payload、project tag、内联附件内容、snapshot 身份，并比较升级前后的 commit 与 object-version 身份，最后验证重复升级幂等。
 
-另外，实测 `MDBX1.0` CLI 可以从已由当前 reader 升级的副本中列出该 project 和 entry。这只证明 MDBX1 物理兼容投影仍可读取，不表示旧 binary 是安全的 MDBX2 writer：旧代码不会执行 `min_writer_version` 门禁，也无法保存未来语义。vault 声明 `min_writer_version = MDBX-2` 后，旧 binary MUST NOT 再执行写入。
+历史验证曾使用 `MDBX1.0` CLI 从 MDBX2 副本列出项目和条目。它不说明旧客户端可以读取或写入 `MDBX-3`。
 
 ### 3.2 有界导航兼容层
 
@@ -238,7 +238,7 @@ MDBX2 同时收紧以下实现边界：
 - `mdbx_storage::backup::BackupService::create_portable_copy_path`
 - UniFFI：`create_portable_backup`
 
-备份发布且取得用户确认后调用：
+备份发布并取得确认后，已认证的 MDBX2 通过原解锁方式打开并升级。没有认证头的旧库也可显式调用：
 
 - `mdbx_storage::migration::upgrade_path`
 - UniFFI：`upgrade_vault`

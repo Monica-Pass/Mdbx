@@ -15,7 +15,7 @@
 
 ## Scope and precedence
 
-**4ever And 4ever, 4ever Monica** means new implementations preserve and upgrade older data. Stop writes on unknown critical semantics and retain the original, ciphertext and recovery materials. MDBX3 is the runtime generation. It writes `MDBX-2`. Check schema, Tiga policy, payload, sync and UniFFI versions independently. See the [runtime manifest](../crates/mdbx-ffi/src/runtime_facade.rs) and [maintenance rules](00-agent-rules.md).
+**4ever And 4ever, 4ever Monica** means new implementations preserve and upgrade older data. Stop writes on unknown critical semantics and retain the original, ciphertext and recovery materials. MDBX3 is the runtime generation. It writes `MDBX-3` and directly upgrades MDBX1 and MDBX2. Check schema, Tiga policy, payload, sync and UniFFI versions independently. See the [runtime manifest](../crates/mdbx-ffi/src/runtime_facade.rs) and [maintenance rules](00-agent-rules.md).
 
 [01 product goals](01-product-spec.md) and 02 include first-generation design and later amendments. Apply each clause within its stated version. Read 03 alongside the separate Glitter contract. Use 09 for upgrades. Verify callable features against the selected source revision, generated bindings and loaded artifact.
 

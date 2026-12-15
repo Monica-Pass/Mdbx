@@ -61,7 +61,7 @@
 vault critical extension、授予密钥访问或协商 peer 会话。
 
 顶层函数 `mdbx_runtime_manifest` 同样不需要打开 vault。它通过独立的
-`MdbxRuntimeManifest` 报告 MDBX3 Runtime 版本、`MDBX-2` 写入格式、当前 schema、可读旧格式、
+`MdbxRuntimeManifest` 报告 MDBX3 Runtime 版本、`MDBX-3` 写入格式、当前 schema、可读旧格式、
 `mdbx-ffi-abi-v1`、`mdbx_ffi` namespace 和 Android `libmdbx_ffi.so` 文件名。该函数采用附加
 接口，现有 MDBX2 bindings 和 `MdbxBuildCapabilityManifest` 保持原样。
 
@@ -155,9 +155,9 @@ Adapter 为每项生成 `MdbxPayloadMigrationOutput` 后，调用 `execute_paylo
 
 Power 整改通过 `setup_password_security_key_unlock`、`list_unlock_methods` 和 `remove_unlock_method` 完成。删除较弱的独立回退后，应使用 `open_vault_with_password_security_key` 重新打开，使活动 session 同时携带两个认证因素。
 
-需要升级确认、备份或进度 UI 的客户端，应在打开前调用 `inspect_vault_migration`，用户确认后再调用 `upgrade_vault`；确定性的字段转换始终由 `mdbx-storage` 完成。普通 `open_vault` 函数保留自动升级，供以兼容为优先的简单调用方使用。
+新建库只写 `MDBX-3`。只读检查、确认并核验原格式备份后，用原解锁方式调用对应的 `open_vault*`。MDBX1、草稿版和 MDBX2 均可直接升级。已认证的 MDBX2 必须验证解锁后才能重新认证文件头，仅传路径的 `upgrade_vault` 不能执行这一步。更早的未认证库可能在验证凭据前迁移。完成后复查格式、schema 和库 ID。
 
-客户端可控迁移应在 `inspect_vault_migration` 之后、`upgrade_vault` 之前调用顶层 `create_portable_backup(source_path, destination)`。该函数只读打开源文件，无需解锁凭据，保留 MDBX1 或 MDBX2 metadata，包含已经提交的 WAL 页面，并保持源主数据库与 WAL 的持久字节不变。
+客户端可控迁移应在 `inspect_vault_migration` 之后、可写打开或显式升级之前调用顶层 `create_portable_backup(source_path, destination)`。该函数只读打开源文件，无需解锁凭据，保留源格式，包含已经提交的 WAL 页面，并保持源主数据库与 WAL 的持久字节不变。
 
 已经打开的 vault 继续调用 `MdbxVault.create_backup(destination)`。两个接口都会验证完整性与 MDBX 身份，并以禁止覆盖的方式发布单个文件；目标主文件、`-wal` 或 `-shm` 已经存在时均返回错误。备份保留源 vault 的解锁方式，可以继续使用相同凭据打开。它与 vault 内部 snapshot、sync bundle 分别承担完整文件副本、逻辑恢复点和增量传输职责；WAL 活跃时客户端不得仅复制 SQLite 主文件。
 

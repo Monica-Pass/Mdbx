@@ -6,9 +6,9 @@ This directory contains the Rust workspace and implementation notes for Monica M
 
 MDBX is Monica's local-first advanced encrypted database core. It provides durable authenticated storage, Git-like logical history, synchronization conflict handling, snapshots, and Tiga security policy for versioned Collections, ObjectRecords, and binary content. Passwords, bookmarks, mail, Steam `mafile`, and future domains are trimmable domain Adapters.
 
-The current format generation is **MDBX2**, stored as `MDBX-2`. MDBX2 automatically and transactionally upgrades `MDBX-1` and `MDBX-1-DRAFT` vaults. See `docs/09-mdbx2-compatibility.md` for the compatibility contract.
+New and upgraded vaults use **MDBX3** (`MDBX-3`, schema 17). `MDBX-1`, `MDBX-1-DRAFT` and `MDBX-2` upgrade directly without an intermediate client. See the [migration contract](docs/09-mdbx2-compatibility.md).
 
-This revision identifies MDBX3 Runtime as `3.0.0-alpha.1`. It continues to write `MDBX-2` and preserves the `mdbx_ffi` namespace and Android `libmdbx_ffi.so` filename. The additive `mdbx_runtime_manifest` function reports runtime, schema, and ABI identity without changing existing bindings or the build capability interface.
+This revision identifies MDBX3 Runtime as `3.0.0-alpha.1`. It writes `MDBX-3` and preserves the `mdbx_ffi` namespace and Android `libmdbx_ffi.so` filename. The additive `mdbx_runtime_manifest` function reports runtime, schema, and ABI identity without changing existing bindings or the build capability interface.
 
 A single Android ELF shared object cannot run across ARM32, ARM64, and x86_64. MDBX3 release builds therefore produce three ABI-specific thin packages plus a compatibility universal package. F-Droid and direct APK distribution should use per-ABI APK variants so each device installs only one shared object. See `mdbx3-runtime-design/07-android-abi-distribution.zh-CN.md` for the package contract.
 
@@ -134,7 +134,7 @@ For exported methods, JSON payload rules, binding generation, iOS packaging note
 
 Key capabilities currently verified in the Rust storage core:
 
-- Writable open automatically upgrades MDBX-1 and MDBX-1-DRAFT vaults to MDBX-2; migration is idempotent and unknown critical extensions block writes.
+- Inspect first and retain a backup in the original format. Sealed MDBX2 files upgrade after verified unlock. Migration is idempotent and unknown critical extensions block writes.
 - Tiga2 expands Sky/Multi/Power into versioned runtime policies for sessions, reveal, clipboard, export, attachments, recovery, device assurance, and audit.
 - Scoped policy changes strengthen by default. Exact exceptions, authorization decisions, and audit events sync across devices, with stricter conflict resolution.
 - Writable open runs migrations up to the target schema. This revision uses 17. Read `mdbx_runtime_manifest().current_schema_version` for the installed runtime. Legacy weak overrides and non-compliant unlock setups enter remediation without locking users out.
