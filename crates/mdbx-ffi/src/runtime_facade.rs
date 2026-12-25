@@ -3,7 +3,7 @@ use mdbx_storage::schema::SCHEMA_VERSION;
 
 pub const MDBX_RUNTIME_MANIFEST_PROFILE_V1: &str = "mdbx-runtime-manifest-v1";
 pub const MDBX_RUNTIME_NAME: &str = "MDBX3";
-pub const MDBX_RUNTIME_VERSION: &str = "3.0.0-alpha.1";
+pub const MDBX_RUNTIME_VERSION: &str = "3.0.0";
 pub const MDBX_RUNTIME_BUILD_PROFILE_V1: &str = "mdbx3-ffi-compatible-v1";
 pub const MDBX_FFI_ABI_PROFILE_V1: &str = "mdbx-ffi-abi-v1";
 pub const MDBX_FFI_NAMESPACE: &str = "mdbx_ffi";

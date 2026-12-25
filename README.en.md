@@ -8,7 +8,7 @@ MDBX is Monica's local-first advanced encrypted database core. It provides durab
 
 New and upgraded vaults use **MDBX3** (`MDBX-3`, schema 17). `MDBX-1`, `MDBX-1-DRAFT` and `MDBX-2` upgrade directly without an intermediate client. See the [migration contract](docs/09-mdbx2-compatibility.md).
 
-This revision identifies MDBX3 Runtime as `3.0.0-alpha.1`. It writes `MDBX-3` and preserves the `mdbx_ffi` namespace and Android `libmdbx_ffi.so` filename. The additive `mdbx_runtime_manifest` function reports runtime, schema, and ABI identity without changing existing bindings or the build capability interface.
+This revision identifies MDBX3 Runtime as `3.0.0`. It writes `MDBX-3` and preserves the `mdbx_ffi` namespace and Android `libmdbx_ffi.so` filename. The additive `mdbx_runtime_manifest` function reports runtime, schema, and ABI identity without changing existing bindings or the build capability interface.
 
 A single Android ELF shared object cannot run across ARM32, ARM64, and x86_64. MDBX3 release builds therefore produce three ABI-specific thin packages plus a compatibility universal package. F-Droid and direct APK distribution should use per-ABI APK variants so each device installs only one shared object. See `mdbx3-runtime-design/07-android-abi-distribution.zh-CN.md` for the package contract.
 

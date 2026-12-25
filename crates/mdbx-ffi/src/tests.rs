@@ -374,7 +374,7 @@ fn runtime_manifest_advertises_mdbx3_writes_and_legacy_inputs_without_a_vault() 
 
     assert_eq!(manifest.profile, "mdbx-runtime-manifest-v1");
     assert_eq!(manifest.runtime_name, "MDBX3");
-    assert_eq!(manifest.runtime_version, "3.0.0-alpha.1");
+    assert_eq!(manifest.runtime_version, "3.0.0");
     assert_eq!(manifest.implementation_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest.build_profile, "mdbx3-ffi-compatible-v1");
     assert_eq!(manifest.storage_format, mdbx_storage::migration::FORMAT_V3);

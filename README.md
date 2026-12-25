@@ -8,7 +8,7 @@ MDBX 是 Monica 的本地优先高级加密数据库核心。它为经过认证�
 
 当前新建和升级后的文件统一为 **MDBX3**（`MDBX-3`，schema 17）。`MDBX-1`、`MDBX-1-DRAFT` 和 `MDBX-2` 可直接升级，无需中间客户端。见[兼容与迁移规范](docs/09-mdbx2-compatibility.zh-CN.md)。
 
-本修订的 MDBX3 Runtime 预发布版本为 `3.0.0-alpha.1`。它写入 `MDBX-3`，并保留 `mdbx_ffi` namespace 与 Android `libmdbx_ffi.so` 文件名。客户端可通过新增的 `mdbx_runtime_manifest` 查询运行库、schema 和 ABI 身份；原有 bindings 与 build capability 接口保持不变。
+本修订的 MDBX3 Runtime 版本为 `3.0.0`。它写入 `MDBX-3`，并保留 `mdbx_ffi` namespace 与 Android `libmdbx_ffi.so` 文件名。客户端可通过新增的 `mdbx_runtime_manifest` 查询运行库、schema 和 ABI 身份；原有 bindings 与 build capability 接口保持不变。
 
 Android 的单个 ELF SO 不能跨 ARM32、ARM64 和 x86_64 运行。MDBX3 正式构建会同时生成三个按 ABI 分发的薄包和一个兼容全量包；F-Droid/直接 APK 应使用多 APK variant，使每台设备只安装一个 SO。设计与资产结构见 `mdbx3-runtime-design/07-android-abi-distribution.zh-CN.md`。
 
