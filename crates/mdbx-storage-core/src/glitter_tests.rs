@@ -25,10 +25,13 @@ fn empty_glitter() -> VaultConnection {
 }
 
 fn insert_wrapper(conn: &VaultConnection, kind: UnlockMethodType, params: &KdfParams) {
+    // Use a structurally valid envelope to isolate factor and Argon2id checks.
+    let wrapped =
+        mdbx_crypto::glitter::wrap(&[1; 32], &[2; 32], &[3; 16], b"test", &[4; 32]).unwrap();
     conn.inner().execute(
         "INSERT INTO unlock_methods (method_id,method_type,kdf_profile_id,kdf_params_ct,wrapped_vault_key_ct,created_at,updated_at)
-         VALUES (?1,?2,'argon2id',?3,X'00','test','test')",
-        rusqlite::params![Uuid::new_v4().to_string(), kind.to_string(), params.to_json_bytes()],
+         VALUES (?1,?2,?3,?4,?5,'test','test')",
+        rusqlite::params![Uuid::new_v4().to_string(), kind.to_string(), GLITTER_KDF_PROFILE, params.to_json_bytes(), wrapped],
     ).unwrap();
 }
 
@@ -100,8 +103,23 @@ fn glitter_default_apis_accept_portable_password_key_and_unicode_normalization()
         },
     )
     .unwrap();
-    UnlockService::setup_password_security_key(&mut conn, "  café  ", &[7; 32], TigaMode::Glitter)
+    let slot = UnlockService::setup_password_security_key(
+        &mut conn,
+        "  café  ",
+        &[7; 32],
+        TigaMode::Glitter,
+    )
+    .unwrap();
+    assert!(mdbx_crypto::glitter::is_wrapped_key(
+        &slot.wrapped_vault_key_ct
+    ));
+    assert_eq!(slot.kdf_profile_id, GLITTER_KDF_PROFILE);
+    let root = conn.keyring().unwrap();
+    let data = conn
+        .keyring_for_epoch(conn.active_key_epoch_id().unwrap())
         .unwrap();
+    assert!(root.vault_key != data.vault_key);
+    assert!(root.record_subkey != data.record_subkey);
     assert_eq!(
         conn.authenticated_device_context().unwrap().assurance,
         DeviceAssurance::Standard
@@ -227,12 +245,8 @@ fn glitter_rejects_excessive_kdf_parameters_before_any_unwrap_or_session() {
         insert_wrapper(&conn, UnlockMethodType::PasswordSecurityKey, &excessive);
         // Assert the non-deriving preflight first: a regression must fail the
         // test before attempting a deliberately unbounded Argon2 workload.
-        let early = UnlockService::validate_glitter_path(
-            &conn,
-            UnlockMethodType::PasswordSecurityKey,
-            None,
-        )
-        .unwrap_err();
+        let (_, slots) = UnlockService::glitter_slots(&conn).unwrap();
+        let early = UnlockService::glitter_params(&slots).unwrap_err();
         assert!(
             early.to_string().contains("weak or unsupported"),
             "{field}: {early}"
@@ -269,10 +283,7 @@ fn glitter_bounds_slot_count_and_untrusted_columns_before_materialization() {
     let mut padded = supported.to_json_bytes();
     padded.resize(GLITTER_MAX_KDF_PARAMS_BYTES, b' ');
     conn.inner()
-        .execute(
-            "UPDATE unlock_methods SET kdf_params_ct = ?1, wrapped_vault_key_ct = zeroblob(256)",
-            [padded],
-        )
+        .execute("UPDATE unlock_methods SET kdf_params_ct = ?1", [padded])
         .unwrap();
     assert_eq!(UnlockService::list_methods(&conn).unwrap().len(), 8);
     assert!(
@@ -301,7 +312,7 @@ fn glitter_bounds_slot_count_and_untrusted_columns_before_materialization() {
 
     for assignment in [
         "kdf_params_ct = zeroblob(4097)",
-        "wrapped_vault_key_ct = zeroblob(257)",
+        "wrapped_vault_key_ct = zeroblob(1689)",
         "kdf_params_ct = zeroblob(4194304)",
         "wrapped_vault_key_ct = zeroblob(4194304)",
         "method_id = printf('%0257d', 0)",
@@ -365,15 +376,38 @@ fn glitter_marker_is_immutable_and_old_profiles_cannot_convert() {
 }
 
 #[test]
-fn glitter_wrapping_domain_cannot_be_opened_as_legacy() {
-    let unlock_key = [7; 32];
-    let vault_key = [9; 32];
-    let wrapped = aead::encrypt(&unlock_key, &vault_key, GLITTER_VAULT_KEY_WRAP_AAD).unwrap();
-    assert!(UnlockService::unwrap_vault_key(&unlock_key, &wrapped).is_err());
-    assert_eq!(
-        UnlockService::unwrap_vault_key_with_aad(&unlock_key, &wrapped, GLITTER_VAULT_KEY_WRAP_AAD)
-            .unwrap()
-            .as_slice(),
-        &vault_key
-    );
+fn glitter_ml_kem_rejects_mixed_salts_and_retired_or_truncated_wrappers() {
+    let conn = empty_glitter();
+    let mut params = KdfParams::for_password_with_mode(TigaMode::Glitter);
+    params.salt = vec![3; 32];
+    for _ in 0..2 {
+        insert_wrapper(&conn, UnlockMethodType::PasswordSecurityKey, &params);
+    }
+    let (_, mut slots) = UnlockService::glitter_slots(&conn).unwrap();
+    assert!(UnlockService::unwrap_vault_key(&[1; 32], &slots[0].wrapped_vault_key_ct).is_err());
+    params.salt[0] ^= 1;
+    slots[1].kdf_params_ct = params.to_json_bytes();
+    assert!(UnlockService::glitter_params(&slots).is_err());
+    for invalid in [
+        aead::encrypt(&[1; 32], &[2; 32], b"mdbx-vault-key-wrap:glitter-v1").unwrap(),
+        vec![0; GLITTER_MAX_WRAPPED_KEY_BYTES - 1],
+        vec![0; GLITTER_MAX_WRAPPED_KEY_BYTES],
+    ] {
+        conn.inner()
+            .execute(
+                "UPDATE unlock_methods SET wrapped_vault_key_ct = ?1 WHERE rowid = 2",
+                [invalid],
+            )
+            .unwrap();
+        let (_, invalid_slots) = UnlockService::glitter_slots(&conn).unwrap();
+        assert!(UnlockService::glitter_params(&invalid_slots).is_err());
+        let assessment =
+            UnlockService::assess_tiga_unlock_policy(&conn, TigaMode::Glitter).unwrap();
+        assert!(!assessment.satisfies_policy);
+        assert!(assessment
+            .warnings
+            .iter()
+            .any(|message| message.contains("ML-KEM-1024")));
+    }
+    assert!(conn.keyring().is_none());
 }

@@ -1,6 +1,6 @@
 # MDBX 安全规范
 
-> 本文的三档指 Sky、Multi、Power 的策略 v2。Glitter 使用独立的[策略 v3 契约](TIGA-GLITTER.md)。[Monica Android](android/README.zh-CN.md) 只开放前三档。
+> 本文的三档指 Sky、Multi、Power 的策略 v2。Glitter 的 ML-KEM-1024 封装和密钥文件要求见[策略 v4 契约](TIGA-GLITTER.md)。[Monica Android](android/README.zh-CN.md) 只开放前三档。
 
 版本：`MDBX-2 / Tiga policy 2`
 

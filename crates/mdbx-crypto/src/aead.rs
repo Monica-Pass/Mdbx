@@ -16,6 +16,13 @@ const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
 const COMMITMENT_DOMAIN: &[u8] = b"mdbx-aead-key-commitment-v1";
 
+pub(crate) const COMMITTED_KEY_LEN: usize =
+    COMMITTED_MAGIC.len() + COMMITMENT_LEN + NONCE_LEN + 32 + TAG_LEN;
+
+pub(crate) fn is_committed_key(ciphertext: &[u8]) -> bool {
+    ciphertext.len() == COMMITTED_KEY_LEN && ciphertext.starts_with(COMMITTED_MAGIC)
+}
+
 /// 使用 XChaCha20-Poly1305 加密。
 ///
 /// # Arguments

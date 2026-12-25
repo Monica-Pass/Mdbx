@@ -28,7 +28,8 @@ fn connection_for(mut conn: VaultConnection) -> VaultConnection {
     )
     .unwrap();
     conn.active_key_epoch_id = Some("synthetic-verified-epoch".into());
-    conn.keyring = Some(Keyring::from_vault_key(&[7; 32], b"synthetic-runtime-test").unwrap());
+    conn.keyring =
+        Some(Keyring::from_glitter_key(&[7; 32], b"synthetic-runtime-test", None).unwrap());
     conn.attach_session(VaultSession {
         session_id: "synthetic-session".into(),
         unlock_method: UnlockMethodType::PasswordSecurityKey,
@@ -45,6 +46,45 @@ fn connection_for(mut conn: VaultConnection) -> VaultConnection {
         .insert("entry", "synthetic", "title", b"ct", b"title");
     assert_eq!(conn.metadata_cache_stats().entries, 1);
     conn
+}
+
+#[test]
+fn glitter_epoch_refresh_preserves_shortened_deadline_and_device_and_wipes_titles() {
+    let mut conn = connection();
+    let deadline = Instant::now() + Duration::from_secs(90);
+    conn.glitter_auth_deadline = Some(deadline);
+    let previous = conn.authenticated_device.clone().unwrap();
+    let epochs = HashMap::from([(
+        "rotated".to_string(),
+        Keyring::from_glitter_key(&[8; 32], b"test", Some("rotated")).unwrap(),
+    )]);
+    conn.refresh_glitter_epochs("rotated".into(), epochs)
+        .unwrap();
+    assert_eq!(conn.glitter_auth_deadline, Some(deadline));
+    assert_eq!(conn.authenticated_device.as_ref(), Some(&previous));
+    assert_eq!(conn.metadata_cache_stats().entries, 0);
+    conn.glitter_auth_deadline = Some(Instant::now() - Duration::from_secs(1));
+    assert!(conn
+        .refresh_glitter_epochs("expired".into(), HashMap::new())
+        .is_err());
+    assert!(conn.keyring().is_none());
+}
+
+#[test]
+fn glitter_runtime_rejects_removing_only_the_ml_kem_marker() {
+    let mut conn = connection();
+    conn.check_runtime_authentication().unwrap();
+    conn.inner()
+        .execute(
+            "UPDATE vault_meta SET critical_extensions = ?1",
+            [r#"["tiga-glitter-v1"]"#],
+        )
+        .unwrap();
+    assert!(crate::unlock::UnlockService::is_glitter(&conn).is_err());
+    assert!(crate::tiga::TigaService::resolve_vault_policy(&conn).is_err());
+    assert!(conn.check_runtime_authentication().is_err());
+    assert!(conn.keyring().is_none());
+    assert!(conn.active_session().is_none());
 }
 
 #[test]

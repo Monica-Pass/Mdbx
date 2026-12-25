@@ -31,7 +31,7 @@ pub const MIGRATION_VAULT_HEADER_AUTH: &str = "mdbx-2-vault-header-auth-v1";
 pub const FIELD_KEY_EPOCHS_EXTENSION: &str = "field-key-epochs-v1";
 pub const SNAPSHOT_RECORD_AUTH_EXTENSION: &str = "snapshot-record-auth-v1";
 pub const AUTHENTICATED_STATE_ROOT_EXTENSION: &str = "authenticated-state-root-v1";
-pub const GLITTER_EXTENSION: &str = "tiga-glitter-v1";
+pub const GLITTER_EXTENSION: &str = "tiga-glitter-ml-kem-1024-v1";
 pub const MIGRATION_SNAPSHOT_LIFECYCLE: &str = "mdbx-2-snapshot-lifecycle-v1";
 
 pub const INIT_KEY_EPOCH_PROFILE_ID: &str = "mdbx-init-marker-v1";
@@ -126,10 +126,19 @@ pub fn is_glitter_db(conn: &Connection) -> StorageResult<bool> {
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let marked = has_critical_extension(&extensions, GLITTER_EXTENSION)?;
-    if marked != (mode == "glitter")
-        || (marked && version != GLITTER_POLICY_VERSION)
-        || (!marked && version == GLITTER_POLICY_VERSION)
+    let extensions = parse_critical_extensions(&extensions)?;
+    let marked = mode == "glitter";
+    let count = extensions
+        .iter()
+        .filter(|s| *s == GLITTER_EXTENSION)
+        .count();
+    if count != usize::from(marked)
+        || (marked
+            && (version != GLITTER_POLICY_VERSION
+                || extensions
+                    .iter()
+                    .any(|s| !SUPPORTED_CRITICAL_EXTENSIONS.contains(&s.as_str()))))
+        || (!marked && version != mdbx_core::tiga::TIGA_POLICY_VERSION)
     {
         return Err(StorageError::Validation(
             "unsupported Tiga policy version or inconsistent Glitter format contract".into(),

@@ -45,6 +45,24 @@ fn micros(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1_000_000.0
 }
 
+fn verify_update(vault: &MdbxVault, id: &str, mode: MdbxTigaMode) {
+    assert_eq!(
+        vault
+            .get_object_summary(id.to_owned())
+            .unwrap()
+            .unwrap()
+            .title,
+        "Updated synthetic title"
+    );
+    let object = vault
+        .reveal_object_with_device_context(id.to_owned(), device(mode))
+        .unwrap()
+        .object
+        .unwrap();
+    let payload: Value = serde_json::from_str(&object.payload_json).unwrap();
+    assert_eq!(payload["password"], "updated-synthetic-secret");
+}
+
 fn percentile(values: &[f64], fraction: f64) -> f64 {
     let mut ordered = values.to_vec();
     ordered.sort_by(f64::total_cmp);
@@ -138,26 +156,37 @@ fn scenario(mode: MdbxTigaMode, count: usize, round: usize) -> Value {
         )
         .unwrap();
     let update_50_us = micros(start);
-    assert_eq!(
-        vault
-            .get_object_summary(ids[0].clone())
-            .unwrap()
-            .unwrap()
-            .title,
-        "Updated synthetic title"
-    );
-    let disclosure = vault
-        .reveal_object_with_device_context(ids[0].clone(), device(mode))
-        .unwrap();
-    assert!(
-        disclosure.object.is_some(),
-        "updated secret must remain readable through policy authorization"
-    );
+    verify_update(&vault, &ids[0], mode);
     let size = std::fs::metadata(&path).unwrap().len();
-    drop(vault);
+    let backup_unlock_us = if matches!(mode, MdbxTigaMode::Glitter) {
+        let backup = vec![0x42; 32];
+        vault
+            .setup_password_security_key_unlock(
+                "synthetic backup".into(),
+                backup.clone(),
+                device(mode),
+            )
+            .unwrap();
+        drop(vault);
+        let start = Instant::now();
+        let reopened = open_vault_with_password_security_key_and_device_context(
+            path.clone(),
+            "synthetic backup".into(),
+            backup,
+            device_id.into(),
+            device(mode),
+        )
+        .unwrap();
+        let elapsed = micros(start);
+        verify_update(&reopened, &ids[0], mode);
+        Some(elapsed)
+    } else {
+        None
+    };
     json!({
         "mode": format!("{mode:?}"), "round": round, "entries": count,
         "create_us": create_us, "full_unlock_us": full_unlock_us,
+        "backup_unlock_us": backup_unlock_us,
         "batch_create_us": batch_create_us, "first_scan_us": first_scan_us,
         "warm_scan_p50_us": percentile(&scans, 0.5), "warm_scan_p95_us": percentile(&scans, 0.95),
         "warm_scan_samples_us": scans, "update_50_us": update_50_us,
@@ -175,7 +204,7 @@ fn main() {
     assert!((50..=10_000).contains(&count) && (1..=5).contains(&rounds));
     println!(
         "{}",
-        json!({"benchmark":"glitter-native-v1", "hardware_validation":false,
+        json!({"benchmark":"glitter-ml-kem-1024-v1", "hardware_validation":false,
         "device_context":"Standard portable Sky/Glitter; synthetic Power capabilities; not hardware attestation",
         "factors":"same combined password and 32-byte factor on all profiles",
         "profile":"release", "os":std::env::consts::OS, "arch":std::env::consts::ARCH,

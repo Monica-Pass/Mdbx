@@ -11,8 +11,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
-argon2 = { workspace = true }
+argon2 = { workspace = true, features = ["zeroize"] }
 chacha20poly1305 = { workspace = true }
+fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-1024"] }
 hkdf = { workspace = true }
 rand = { workspace = true }
 zeroize = { workspace = true }

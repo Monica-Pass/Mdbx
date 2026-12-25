@@ -411,7 +411,7 @@ fn glitter_sync_preserves_format_floor_and_rejects_weak_overrides() {
     .unwrap();
     let mut incoming = TigaVaultStateRow {
         default_tiga_mode: "glitter".into(),
-        policy_version: 3,
+        policy_version: 4,
         compliance_status: "compliant".into(),
         updated_at: "test".into(),
     };
@@ -419,6 +419,8 @@ fn glitter_sync_preserves_format_floor_and_rejects_weak_overrides() {
     incoming.default_tiga_mode = "power".into();
     assert!(apply_tiga_vault_state(&conn, &incoming).is_err());
     incoming.default_tiga_mode = "glitter".into();
+    incoming.policy_version = 3;
+    assert!(apply_tiga_vault_state(&conn, &incoming).is_err());
     incoming.policy_version = 2;
     assert!(apply_tiga_vault_state(&conn, &incoming).is_err());
     for policy in [

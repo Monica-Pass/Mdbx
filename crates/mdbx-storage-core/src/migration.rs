@@ -702,35 +702,16 @@ fn validate_current_schema(conn: &Connection) -> StorageResult<()> {
             )));
         }
     }
-    let (schema_version, policy_version): (i64, i64) = conn.query_row(
-        "SELECT schema_version, tiga_policy_version FROM vault_meta",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let schema_version: i64 =
+        conn.query_row("SELECT schema_version FROM vault_meta", [], |row| {
+            row.get(0)
+        })?;
     if schema_version != i64::from(CURRENT_SCHEMA_VERSION) {
         return Err(StorageError::Validation(format!(
             "unsupported MDBX-2 schema version {schema_version}; expected {CURRENT_SCHEMA_VERSION}"
         )));
     }
-    let glitter = has_critical_extension(&critical_extensions, GLITTER_EXTENSION)?;
-    let expected_policy_version = if glitter {
-        mdbx_core::tiga::GLITTER_POLICY_VERSION
-    } else {
-        TIGA_POLICY_VERSION
-    };
-    if policy_version != i64::from(expected_policy_version) {
-        return Err(StorageError::Validation(format!(
-            "unsupported Tiga policy version {policy_version}; expected {expected_policy_version}"
-        )));
-    }
-    let mode: String = conn.query_row("SELECT default_tiga_mode FROM vault_meta", [], |row| {
-        row.get(0)
-    })?;
-    if glitter != (mode == "glitter") {
-        return Err(StorageError::Validation(
-            "Glitter profile and critical extension disagree".into(),
-        ));
-    }
+    crate::format_meta::is_glitter_db(conn)?;
     Ok(())
 }
 
@@ -813,12 +794,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn glitter_rejects_duplicate_markers_during_schema_validation() {
+        let conn = VaultConnection::open_in_memory().unwrap();
+        crate::init::initialize_vault(
+            &conn,
+            &crate::init::VaultInitParams {
+                default_tiga_mode: "glitter".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        validate_current_schema(conn.inner()).unwrap();
+        let duplicate = serde_json::to_string(&[GLITTER_EXTENSION; 2]).unwrap();
+        conn.inner()
+            .execute(
+                "UPDATE vault_meta SET critical_extensions = ?1",
+                [duplicate],
+            )
+            .unwrap();
+        assert!(validate_current_schema(conn.inner()).is_err());
+    }
+
+    #[test]
     fn glitter_critical_extension_is_unknown_to_previous_reader_allowlist() {
         let encoded = merge_critical_extension("", GLITTER_EXTENSION).unwrap();
         assert!(!has_unknown_critical_extensions(&encoded));
-        // Exact pre-Glitter allowlist and rejection predicate. Previous readers
+        // The retired Glitter reader cannot open ML-KEM vaults. Previous readers
         // run this check before any schema upgrade or writable vault open.
         let previous_supported = [
+            "tiga-glitter-v1",
             FIELD_KEY_EPOCHS_EXTENSION,
             SNAPSHOT_RECORD_AUTH_EXTENSION,
             AUTHENTICATED_STATE_ROOT_EXTENSION,
@@ -827,6 +831,7 @@ mod tests {
             .unwrap()
             .iter()
             .any(|extension| !previous_supported.contains(&extension.as_str())));
+        assert!(has_unknown_critical_extensions(r#"["tiga-glitter-v1"]"#));
         assert!(has_unknown_critical_extensions(
             "[\"tiga-glitter-v1\",\"future-vault\"]"
         ));

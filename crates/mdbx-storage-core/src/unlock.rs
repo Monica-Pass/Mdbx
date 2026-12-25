@@ -18,20 +18,21 @@ use crate::format_meta::{
 use crate::tiga::TigaService;
 use crate::tiga_policy::TigaAuthorizationContext;
 
+mod glitter;
+use glitter::GLITTER_KDF_PROFILE;
+
 /// AEAD 包装 vault 密钥时使用的 AAD。
 const VAULT_KEY_WRAP_AAD: &[u8] = b"mdbx-vault-key-wrap";
-// A stripped/reinitialized header must never turn a Glitter wrapper into a
-// legacy unlock path. This domain is authenticated by the wrapper itself.
-const GLITTER_VAULT_KEY_WRAP_AAD: &[u8] = b"mdbx-vault-key-wrap:glitter-v1";
 const ACTIVE_KEY_EPOCH_AAD: &[u8] = b"mdbx-active-key-epoch-wrap";
 const ACTIVE_KEY_EPOCH_PROFILE_ID: &str = "mdbx-active-key-epoch-v1";
 const GLITTER_MAX_UNLOCK_METHODS: usize = 8;
 const GLITTER_MAX_KDF_PARAMS_BYTES: usize = 4096;
-const GLITTER_MAX_WRAPPED_KEY_BYTES: usize = 256;
+const GLITTER_MAX_WRAPPED_KEY_BYTES: usize = mdbx_crypto::glitter::WRAPPED_KEY_LEN;
 
 /// 保管库解锁服务。
 ///
-/// 支持三种用户可见的解锁方式：PIN、密码、安全密钥。
+/// 支持 PIN、密码、安全密钥和组合凭据。闪耀只允许密码与密钥文件组合，
+/// 通过 Argon2id 和 ML-KEM-1024 共同包装库密钥，分代数据密钥独立生成。
 ///
 /// 密钥层级：
 /// ```text
@@ -85,17 +86,6 @@ impl UnlockService {
                     "Glitter permits only full-strength password + security key wrappers".into(),
                 ));
             }
-            for slot in Self::list_methods(conn)? {
-                let params = KdfParams::from_json_bytes(&slot.kdf_params_ct)
-                    .map_err(StorageError::Validation)?;
-                if slot.method_type != UnlockMethodType::PasswordSecurityKey
-                    || !params.is_supported_glitter_v1()
-                {
-                    return Err(StorageError::Validation(
-                        "Glitter contains a weak or unsupported unlock wrapper".into(),
-                    ));
-                }
-            }
         } else if mode == Some(TigaMode::Glitter) {
             return Err(StorageError::Validation(
                 "Glitter requires a newly created Glitter vault".into(),
@@ -137,7 +127,7 @@ impl UnlockService {
             UnlockMethodType::Pin,
             &kdf_params,
             &wrapped,
-            &active_epoch_wrapped,
+            Some(&active_epoch_wrapped),
         )?;
         Self::create_and_attach_session(conn, UnlockMethodType::Pin)?;
         Self::refresh_tiga_compliance(conn)?;
@@ -194,7 +184,7 @@ impl UnlockService {
             UnlockMethodType::Password,
             &kdf_params,
             &wrapped,
-            &active_epoch_wrapped,
+            Some(&active_epoch_wrapped),
         )?;
         Self::create_and_attach_session(conn, UnlockMethodType::Password)?;
         Self::refresh_tiga_compliance(conn)?;
@@ -238,7 +228,7 @@ impl UnlockService {
             UnlockMethodType::SecurityKey,
             &kdf_params,
             &wrapped,
-            &active_epoch_wrapped,
+            Some(&active_epoch_wrapped),
         )?;
         Self::create_and_attach_session(conn, UnlockMethodType::SecurityKey)?;
         Self::refresh_tiga_compliance(conn)?;
@@ -293,18 +283,8 @@ impl UnlockService {
         mode: TigaMode,
     ) -> StorageResult<UnlockMethod> {
         Self::validate_glitter_path(conn, UnlockMethodType::PasswordSecurityKey, Some(mode))?;
-        let preserve_session = mode == TigaMode::Glitter && conn.active_session().is_some();
-        if mode == TigaMode::Glitter
-            && Self::list_methods(conn)?.len() >= GLITTER_MAX_UNLOCK_METHODS
-        {
-            return Err(StorageError::Validation(
-                "Glitter supports at most eight combined unlock wrappers".into(),
-            ));
-        }
-        if Self::is_glitter(conn)? && key_data.len() < 32 {
-            return Err(StorageError::Validation(
-                "Glitter security-key material must contain at least 32 bytes".into(),
-            ));
+        if mode == TigaMode::Glitter {
+            return Self::setup_glitter(conn, password, key_data);
         }
         Self::validate_password(password)?;
         Self::validate_security_key_data(key_data)?;
@@ -321,34 +301,18 @@ impl UnlockService {
         let unlock_key = Self::derive_key(combined.as_slice(), &kdf_params)?;
 
         let vault_key = Self::get_or_generate_vault_key(conn)?;
-        let wrapped = if mode == TigaMode::Glitter {
-            aead::encrypt(
-                unlock_key.as_slice(),
-                vault_key.as_slice(),
-                GLITTER_VAULT_KEY_WRAP_AAD,
-            )
-            .map_err(StorageError::Crypto)?
-        } else {
-            Self::wrap_vault_key(unlock_key.as_slice(), vault_key.as_slice())?
-        };
-        let active_epoch_wrapped = Self::wrap_active_key_epoch(vault_key.as_slice())?;
-
-        if !preserve_session {
-            Self::attach_verified_keyring(conn, vault_key.as_slice())?;
-        }
+        let wrapped = Self::wrap_vault_key(&unlock_key, &vault_key)?;
+        let active_epoch_wrapped = Self::wrap_active_key_epoch(&vault_key)?;
+        Self::attach_verified_keyring(conn, &vault_key)?;
 
         let method = Self::store_method(
             conn,
             UnlockMethodType::PasswordSecurityKey,
             &kdf_params,
             &wrapped,
-            &active_epoch_wrapped,
+            Some(&active_epoch_wrapped),
         )?;
-        // Enrolling a backup wrapper is administration, not a fresh credential
-        // authentication. Preserve the original session and its monotonic bound.
-        if !preserve_session {
-            Self::create_and_attach_session(conn, UnlockMethodType::PasswordSecurityKey)?;
-        }
+        Self::create_and_attach_session(conn, UnlockMethodType::PasswordSecurityKey)?;
         Self::refresh_tiga_compliance(conn)?;
         Ok(method)
     }
@@ -517,16 +481,8 @@ impl UnlockService {
         key_data: &[u8],
         device: &mdbx_core::tiga::DeviceContext,
     ) -> StorageResult<VaultSession> {
-        let glitter = Self::is_glitter(conn)?;
-        Self::validate_glitter_path(conn, UnlockMethodType::PasswordSecurityKey, None)?;
-        if glitter {
-            Self::validate_glitter_device(device)?;
-            Self::validate_password(password)?;
-            if key_data.len() < 32 {
-                return Err(StorageError::Validation(
-                    "Glitter security-key material must contain at least 32 bytes".into(),
-                ));
-            }
+        if Self::is_glitter(conn)? {
+            return Self::unlock_glitter(conn, password, key_data, device);
         }
         Self::validate_security_key_data(key_data)?;
         let normalized = Zeroizing::new(Self::normalize_unicode(password));
@@ -534,77 +490,18 @@ impl UnlockService {
             normalized.as_bytes(),
             key_data,
         ));
-        let methods = if glitter {
-            // Keep the original format classification. A concurrent metadata
-            // rewrite must not redirect this unlock to the unbounded legacy reader.
-            let methods = Self::list_glitter_methods_bounded(conn)?;
-            // Check every slot in this exact snapshot before the first KDF,
-            // even if path validation saw an older SQLite version.
-            for method in &methods {
-                let params = KdfParams::from_json_bytes(&method.kdf_params_ct)
-                    .map_err(StorageError::Validation)?;
-                if method.method_type != UnlockMethodType::PasswordSecurityKey
-                    || !params.is_supported_glitter_v1()
-                {
-                    return Err(StorageError::Validation(
-                        "Glitter contains a weak or unsupported unlock wrapper".into(),
-                    ));
-                }
-            }
-            methods
-        } else {
-            vec![
-                Self::find_method_by_type(conn, UnlockMethodType::PasswordSecurityKey)?
-                    .ok_or_else(|| {
-                        StorageError::Validation(
-                            "no password + security key unlock method configured".to_string(),
-                        )
-                    })?,
-            ]
-        };
-        let mut unlocked_key = None;
-        let mut last_error = None;
-        for method in methods {
-            let kdf_params = KdfParams::from_json_bytes(&method.kdf_params_ct)
-                .map_err(|e| StorageError::SchemaCreation(format!("invalid KDF params: {}", e)))?;
-            // Recheck the exact values from the bounded snapshot actually used
-            // for derivation; a writer may have changed them after path validation.
-            if glitter && !kdf_params.is_supported_glitter_v1() {
-                return Err(StorageError::Validation(
-                    "Glitter contains a weak or unsupported unlock wrapper".into(),
-                ));
-            }
-            let unlock_key = Self::derive_key(combined.as_slice(), &kdf_params)?;
-            let aad = if glitter {
-                GLITTER_VAULT_KEY_WRAP_AAD
-            } else {
-                VAULT_KEY_WRAP_AAD
-            };
-            match Self::unwrap_vault_key_with_aad(
-                unlock_key.as_slice(),
-                &method.wrapped_vault_key_ct,
-                aad,
-            ) {
-                Ok(key) => {
-                    unlocked_key = Some(key);
-                    break;
-                }
-                Err(error) => last_error = Some(error),
-            }
-        }
-        let vault_key = unlocked_key.ok_or_else(|| {
-            last_error.unwrap_or_else(|| {
-                StorageError::Validation("no combined unlock wrapper available".into())
-            })
-        })?;
-
-        Self::attach_verified_keyring(conn, vault_key.as_slice())?;
-
-        let session = Self::create_and_attach_session(conn, UnlockMethodType::PasswordSecurityKey)?;
-        if glitter {
-            conn.bind_authenticated_device_context(device.clone())?;
-        }
-        Ok(session)
+        let method = Self::find_method_by_type(conn, UnlockMethodType::PasswordSecurityKey)?
+            .ok_or_else(|| {
+                StorageError::Validation(
+                    "no password + security key unlock method configured".into(),
+                )
+            })?;
+        let params =
+            KdfParams::from_json_bytes(&method.kdf_params_ct).map_err(StorageError::Validation)?;
+        let unlock_key = Self::derive_key(&combined, &params)?;
+        let vault_key = Self::unwrap_vault_key(&unlock_key, &method.wrapped_vault_key_ct)?;
+        Self::attach_verified_keyring(conn, &vault_key)?;
+        Self::create_and_attach_session(conn, UnlockMethodType::PasswordSecurityKey)
     }
 
     // -----------------------------------------------------------------------
@@ -817,7 +714,8 @@ impl UnlockService {
             }
             let oversized: bool = conn.inner().query_row(
                 "SELECT EXISTS(SELECT 1 FROM unlock_methods WHERE
-                    length(kdf_params_ct) > ?1 OR length(wrapped_vault_key_ct) > ?2
+                    typeof(kdf_params_ct) != 'blob' OR typeof(wrapped_vault_key_ct) != 'blob'
+                    OR length(kdf_params_ct) > ?1 OR length(wrapped_vault_key_ct) > ?2
                     OR length(CAST(method_id AS BLOB)) > 256
                     OR length(CAST(kdf_profile_id AS BLOB)) > 256
                     OR length(CAST(created_at AS BLOB)) > 128
@@ -894,16 +792,16 @@ impl UnlockService {
         let has_combined_password_security_key = configured_methods
             .iter()
             .any(|m| m.is_combined_password_security_key());
-        let has_required_combined_strength = methods.iter().any(|m| {
-            m.method_type.is_combined_password_security_key()
-                && KdfParams::from_json_bytes(&m.kdf_params_ct)
-                    .map(|params| {
-                        params.meets_mode_strength(mode)
-                            && params.salt.len() >= 16
-                            && (mode != TigaMode::Glitter || params.is_supported_glitter_v1())
-                    })
-                    .unwrap_or(false)
-        });
+        let has_required_combined_strength = if mode == TigaMode::Glitter {
+            matches!(Self::glitter_params(&methods), Ok(Some(_)))
+        } else {
+            methods.iter().any(|m| {
+                m.method_type.is_combined_password_security_key()
+                    && KdfParams::from_json_bytes(&m.kdf_params_ct)
+                        .map(|params| params.meets_mode_strength(mode) && params.salt.len() >= 16)
+                        .unwrap_or(false)
+            })
+        };
         let policy = mode.unlock_policy();
 
         let mut warnings = Vec::new();
@@ -918,35 +816,30 @@ impl UnlockService {
             ));
         }
         if policy.requires_combined_password_security_key && !has_combined_password_security_key {
-            warnings.push(
-                "power mode requires a password + security key combined unlock method".to_string(),
-            );
+            warnings.push(format!(
+                "{mode} mode requires a password + security key combined unlock method"
+            ));
         }
         if policy.requires_combined_password_security_key
             && has_combined_password_security_key
             && !has_required_combined_strength
         {
-            warnings.push(
+            warnings.push(if mode == TigaMode::Glitter {
+                "glitter requires ML-KEM-1024 wrappers with one shared Argon2id profile and salt"
+                    .to_string()
+            } else {
                 "password + security key unlock method uses a weaker KDF profile than power mode"
-                    .to_string(),
-            );
+                    .to_string()
+            });
         }
         if !policy.allows_portable_unlock && has_portable_unlock {
-            warnings.push(
-                "power mode is strongest after removing standalone portable unlock methods"
-                    .to_string(),
-            );
+            warnings.push(format!(
+                "{mode} mode is strongest after removing standalone portable unlock methods"
+            ));
         }
 
         let satisfies_policy = if methods.is_empty() {
             false
-        } else if mode == TigaMode::Glitter {
-            methods.iter().all(|method| {
-                method.method_type == UnlockMethodType::PasswordSecurityKey
-                    && KdfParams::from_json_bytes(&method.kdf_params_ct)
-                        .map(|params| params.is_supported_glitter_v1())
-                        .unwrap_or(false)
-            })
         } else if policy.requires_combined_password_security_key {
             has_required_combined_strength && !has_portable_unlock
         } else {
@@ -1196,8 +1089,13 @@ impl UnlockService {
         let active_key_epoch_id =
             Self::validate_active_key_epoch_with_vault_key(conn, Some(vault_key))?;
         let vault_ctx = Self::read_vault_context(conn)?;
-        let keyring = Keyring::from_vault_key(vault_key, &vault_ctx)?;
-        let epoch_keyrings = Self::load_epoch_keyrings(conn, vault_key, &vault_ctx)?;
+        let glitter = Self::is_glitter(conn)?;
+        let keyring = if glitter {
+            Keyring::from_glitter_key(vault_key, &vault_ctx, None)?
+        } else {
+            Keyring::from_vault_key(vault_key, &vault_ctx)?
+        };
+        let epoch_keyrings = Self::load_epoch_keyrings(conn, vault_key, &vault_ctx, glitter)?;
         Ok((keyring, active_key_epoch_id, epoch_keyrings))
     }
 
@@ -1221,6 +1119,18 @@ impl UnlockService {
                     "vault must be unlocked before refreshing key epochs".to_string(),
                 )
             })?;
+        if conn.is_glitter_session() {
+            let (_, active, epochs) = Self::build_keyring(conn, &vault_key)?;
+            if crate::vault_header_integrity::check(conn)?
+                != crate::vault_header_integrity::VaultHeaderIntegrityStatus::Verified
+            {
+                return Err(StorageError::Validation(
+                    "Glitter requires a verified vault header".into(),
+                ));
+            }
+            crate::integrity_root::verify_if_established(conn)?;
+            return conn.refresh_glitter_epochs(active, epochs);
+        }
         Self::attach_verified_keyring(conn, vault_key.as_slice())
     }
 
@@ -1240,6 +1150,7 @@ impl UnlockService {
         conn: &VaultConnection,
         vault_key: &[u8],
         vault_ctx: &[u8],
+        glitter: bool,
     ) -> StorageResult<HashMap<String, Keyring>> {
         let mut stmt = conn
             .inner()
@@ -1263,6 +1174,11 @@ impl UnlockService {
 
         let mut epoch_keyrings = HashMap::new();
         for (key_epoch_id, status, wrapped_epoch_key_ct, profile) in rows {
+            if glitter && profile != RANDOM_KEY_EPOCH_PROFILE_ID {
+                return Err(StorageError::Validation(
+                    "Glitter requires independent data-key epochs".into(),
+                ));
+            }
             let epoch_key = match profile.as_str() {
                 INIT_KEY_EPOCH_PROFILE_ID if status == "active" => {
                     Zeroizing::new(vault_key.to_vec())
@@ -1320,25 +1236,19 @@ impl UnlockService {
                     )));
                 }
             };
-            epoch_keyrings.insert(
-                key_epoch_id,
-                Keyring::from_vault_key(&epoch_key, vault_ctx)?,
-            );
+            let keyring = if glitter {
+                Keyring::from_glitter_key(&epoch_key, vault_ctx, Some(&key_epoch_id))?
+            } else {
+                Keyring::from_vault_key(&epoch_key, vault_ctx)?
+            };
+            epoch_keyrings.insert(key_epoch_id, keyring);
         }
         Ok(epoch_keyrings)
     }
 
     /// 用 unlock_key 解包得到 vault_key。
     fn unwrap_vault_key(unlock_key: &[u8], wrapped: &[u8]) -> StorageResult<Zeroizing<Vec<u8>>> {
-        Self::unwrap_vault_key_with_aad(unlock_key, wrapped, VAULT_KEY_WRAP_AAD)
-    }
-
-    fn unwrap_vault_key_with_aad(
-        unlock_key: &[u8],
-        wrapped: &[u8],
-        aad: &[u8],
-    ) -> StorageResult<Zeroizing<Vec<u8>>> {
-        aead::decrypt(unlock_key, wrapped, aad)
+        aead::decrypt(unlock_key, wrapped, VAULT_KEY_WRAP_AAD)
             .map(Zeroizing::new)
             .map_err(|e| match e {
                 mdbx_crypto::error::CryptoError::AuthenticationFailed => {
@@ -1389,8 +1299,13 @@ impl UnlockService {
         method_type: UnlockMethodType,
         kdf_params: &KdfParams,
         wrapped_vault_key_ct: &[u8],
-        active_epoch_wrapped_ct: &[u8],
+        active_epoch_wrapped_ct: Option<&[u8]>,
     ) -> StorageResult<UnlockMethod> {
+        let profile = if active_epoch_wrapped_ct.is_none() {
+            GLITTER_KDF_PROFILE
+        } else {
+            "mdbx-default-v1"
+        };
         let method_id = Uuid::new_v4().to_string();
         let now = chrono::Utc::now().to_rfc3339();
         let kdf_params_ct = kdf_params.to_json_bytes();
@@ -1403,13 +1318,15 @@ impl UnlockService {
                 rusqlite::params![
                     method_id,
                     method_type.to_string(),
-                    "mdbx-default-v1",
+                    profile,
                     kdf_params_ct,
                     wrapped_vault_key_ct,
                     now,
                 ],
             )?;
-            Self::bind_active_key_epoch(conn, active_epoch_wrapped_ct, &now)?;
+            if let Some(wrapped) = active_epoch_wrapped_ct {
+                Self::bind_active_key_epoch(conn, wrapped, &now)?;
+            }
             Self::validate_active_key_epoch(conn)?;
             Ok(())
         })?;
@@ -1417,7 +1334,7 @@ impl UnlockService {
         Ok(UnlockMethod {
             method_id,
             method_type,
-            kdf_profile_id: "mdbx-default-v1".to_string(),
+            kdf_profile_id: profile.to_string(),
             kdf_params_ct,
             wrapped_vault_key_ct: wrapped_vault_key_ct.to_vec(),
             created_at: now.clone(),

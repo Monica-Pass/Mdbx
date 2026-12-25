@@ -11,6 +11,7 @@
 - 升级 MUST 保留稳定 ID、密文、commit DAG、object version、tombstone、snapshot、key epoch 和附件内容。
 - 升级失败 MUST 保持原 vault 的 `format_version` 和数据不变。
 - schema 迁移 MUST NOT 隐式执行 key rotation 或全库重新加密。
+- 已废弃的实验性闪耀策略 v3 使用旧关键扩展 `tiga-glitter-v1`。引擎必须在可写打开或迁移前拒绝该扩展，保留原文件。[闪耀 v4](TIGA-GLITTER.md) 需要新建带 `tiga-glitter-ml-kem-1024-v1` 扩展的库。
 
 这里的“兼容上一代”首先保证新实现读取旧数据。已经发布的旧二进制无法理解未来关键语义，因此不能承诺它们可以安全写入任意 MDBX3 vault。
 

@@ -4835,6 +4835,73 @@ mod tests {
     }
 
     #[test]
+    fn glitter_sync_refreshes_rotated_keys_without_renewing_the_session() {
+        let source_path = temp_vault_path("glitter-source");
+        let target_path = temp_vault_path("glitter-target");
+        let mut source = VaultConnection::create(&source_path).unwrap();
+        initialize_vault(
+            &source,
+            &VaultInitParams {
+                default_tiga_mode: "glitter".into(),
+                device_id: "device-a".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        UnlockService::setup_password_security_key(
+            &mut source,
+            "sync password",
+            &[7; 32],
+            mdbx_core::tiga::TigaMode::Glitter,
+        )
+        .unwrap();
+        let source_ctx = CommitContext::new("device-a".into());
+        let target_ctx = CommitContext::new("device-b".into());
+        let before = ProjectRepo::create(&source, &source_ctx, "Before", None, None).unwrap();
+        checkpoint(&source);
+        std::fs::copy(&source_path, &target_path).unwrap();
+        let mut target = VaultConnection::open(&target_path).unwrap();
+        let session = UnlockService::unlock_with_password_security_key(
+            &mut target,
+            "sync password",
+            &[7; 32],
+        )
+        .unwrap();
+        let rotation = rotate_epoch_for_sync(&mut source, &source_ctx, "device-a");
+        let after = ProjectRepo::create(&source, &source_ctx, "After", None, None).unwrap();
+        let mut commits = serialized_commits_from(&source);
+        attach_state_payload_to_commit(&source, &mut commits, &after.head_commit_id);
+        let result = SyncApplyRepo::apply_batch_mut(
+            &mut target,
+            &target_ctx,
+            &CommitBatch::new(commits, 0, true),
+        )
+        .unwrap();
+        assert_eq!(result.conflict_count, 0);
+        target.check_runtime_authentication().unwrap();
+        let active = target.active_session().unwrap();
+        assert_eq!(active.session_id, session.session_id);
+        assert_eq!(
+            active.assurance.authenticated_at_unix_secs,
+            session.assurance.authenticated_at_unix_secs
+        );
+        assert_eq!(
+            target.active_key_epoch_id(),
+            Some(rotation.active_epoch_id.as_str())
+        );
+        for project in [before, after] {
+            let received = ProjectRepo::get_by_id(&target, &project.project_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(received.title_ct, project.title_ct);
+        }
+        drop(source);
+        drop(target);
+        remove_vault_files(&source_path);
+        remove_vault_files(&target_path);
+    }
+
+    #[test]
     fn mutable_sync_apply_refreshes_keys_after_sequential_rotation() {
         let (source_path, target_path, base_project_id) =
             create_key_epoch_sync_pair("sequential-key-epoch");

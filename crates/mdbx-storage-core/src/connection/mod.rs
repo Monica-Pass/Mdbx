@@ -490,18 +490,34 @@ impl VaultConnection {
                     .unwrap_or(proposed)
             });
             self.glitter_auth_deadline = deadline;
-            self.metadata_cache
-                .get_mut()
-                .unwrap_or_else(|error| error.into_inner())
-                .configure(deadline);
-            self.summary_pages
-                .get_mut()
-                .unwrap_or_else(|error| error.into_inner())
-                .configure(deadline);
+            self.configure_metadata_caches(deadline);
         }
     }
 
+    /// Refresh only authenticated data epochs under the existing vault root.
+    /// Rotation invalidates cached titles and leases without renewing authentication.
+    pub(crate) fn refresh_glitter_epochs(
+        &mut self,
+        active: String,
+        epochs: HashMap<String, Keyring>,
+    ) -> StorageResult<()> {
+        self.check_runtime_authentication()?;
+        self.clear_search_index();
+        self.configure_metadata_caches(self.glitter_auth_deadline);
+        self.credential_use_epoch = uuid::Uuid::new_v4();
+        self.active_key_epoch_id = Some(active);
+        self.epoch_keyrings = epochs;
+        Ok(())
+    }
+
     fn invalidate_local_acceleration(&mut self) {
+        self.clear_search_index();
+        self.authenticated_device = None;
+        self.glitter_auth_deadline = None;
+        self.configure_metadata_caches(None);
+    }
+
+    fn clear_search_index(&self) {
         // Discard plaintext title tokens along with the other session caches.
         #[cfg(feature = "derived-search-index")]
         let _ = self.conn.execute_batch(
@@ -512,16 +528,17 @@ impl VaultConnection {
                 DROP TRIGGER IF EXISTS temp.title_delete;
                 DROP TABLE IF EXISTS temp.dirty_titles;",
         );
-        self.authenticated_device = None;
-        self.glitter_auth_deadline = None;
+    }
+
+    fn configure_metadata_caches(&mut self, deadline: Option<Instant>) {
         self.metadata_cache
             .get_mut()
             .unwrap_or_else(|error| error.into_inner())
-            .configure(None);
+            .configure(deadline);
         self.summary_pages
             .get_mut()
             .unwrap_or_else(|error| error.into_inner())
-            .configure(None);
+            .configure(deadline);
     }
 
     /// Bind optional platform capabilities to this exact authenticated session.

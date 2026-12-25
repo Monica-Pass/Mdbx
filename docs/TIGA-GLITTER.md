@@ -1,8 +1,10 @@
 # Glitter native contract
 
 Glitter is an additive Tiga profile. Sky, Multi and Power retain their preset
-values and serialized enum positions. Glitter uses policy version 3; existing
-profiles continue using version 2.
+values, serialized enum positions and policy version 2. Glitter uses Tiga policy
+version 4 inside MDBX-3. The retired experimental policy version 3 and its
+`tiga-glitter-v1` extension are unsupported. Open rejects those files before
+writable access. Clients must preserve the originals and create new v4 vaults.
 
 Client integration is separate from engine capability. Monica Android and
 Monica CLI currently defer Glitter integration; they do not create, open or
@@ -15,7 +17,7 @@ them. These primitives do not imply product-level local or cloud support.
 
 - Every unlock wrapper must combine the password and security-key material.
   Password-only, PIN and security-key-only wrappers are rejected.
-- Glitter-v1 supports exactly Argon2id with 512 MiB, 10 iterations, 4 lanes,
+- Glitter v4 supports exactly Argon2id with 512 MiB, 10 iterations, 4 lanes,
   a 32-byte result, and 16–64 byte salts. These are also resource ceilings:
   "stronger" unbudgeted values reject before any KDF. Generic strength-floor
   comparison alone never establishes support or compliance.
@@ -24,25 +26,42 @@ them. These primitives do not imply product-level local or cloud support.
   biometrics are optional client features, never required unlock factors.
 - Passwords must be nonempty after trimming and are normalized with trim + NFC.
   The native contract does not impose a 16-character or distinct-byte heuristic.
-- `tiga-glitter-v1` is a critical extension covered by the vault header MAC.
-  Previous readers reject unknown extensions before migration/writable open.
-- Glitter key wrappers use the distinct AEAD domain
-  `mdbx-vault-key-wrap:glitter-v1`. Stripping the extension and resetting header
-  authentication cannot make them decrypt through a legacy unwrap path.
+- The header MAC covers exactly one `tiga-glitter-ml-kem-1024-v1` marker in the
+  critical extension list. Earlier readers reject the new marker.
 - Existing vaults cannot be relabeled Glitter. A new vault is required. Profile
   downgrade, weaker sparse overrides and policy exceptions cannot weaken its
   floor. The same rule applies to incoming synchronization state.
 
-Up to eight combined wrappers can be configured. Unlock tries the configured
-wrappers so independently enrolled backup credentials are usable. All wrappers
-are validated before any KDF runs; one strong wrapper cannot hide a weaker one.
-Extra wrappers increase worst-case unlock time. Enrollment preserves the original
-session's authentication time and optional platform context instead of renewing them.
-Before allocating wrapper fields, a bounded SQL count rejects more than eight
-slots; KDF JSON is limited to 4096 bytes and wrapped keys to 256 bytes. Identity,
-profile and timestamp strings are also bounded. These guards and the field read
-share a SQLite snapshot, and all slots from the snapshot actually used for
-derivation are revalidated before the first KDF.
+### Key hierarchy and envelope
+
+Each vault has one random 32-byte salt and up to eight independently randomized
+`glitter-argon2id-ml-kem-1024-v1` credential slots. The engine checks every
+slot's type, profile, budget, common salt and envelope shape before derivation.
+The SQL count and byte limits apply in the same read snapshot as the rows.
+KDF JSON is limited to 4096 bytes. Unlock checks the vault identity and slots
+again in a transaction before attaching the session.
+
+1. Argon2id takes the normalized UTF-8 password and key file, each prefixed by
+   its little-endian u64 byte length. One attempt runs Argon2id once and wipes
+   its working memory. The output supplies the salt for the wrapping-key HKDF.
+2. HKDF-SHA-512 derives the ML-KEM-1024 recipient seed from the key file, vault
+   salt and vault ID. Its two 32-byte halves feed the FIPS 203 key generator.
+   The key file supplies the recipient secret, so its randomness and separate
+   storage are essential. The database stores neither seed nor private key.
+3. Each enrollment encapsulates a fresh shared secret. HKDF-SHA-256 combines it
+   with the Argon2id result, the full KEM ciphertext and the vault ID to derive
+   a 256-bit wrapping key. The exact domain labels are in
+   [glitter.rs](../crates/mdbx-crypto/src/glitter.rs). Each 1688-byte slot holds
+   the 8-byte `MDBXGQ1\0` prefix, a 1568-byte ML-KEM ciphertext and a 112-byte
+   committed XChaCha20-Poly1305 envelope for the random 32-byte vault key.
+   Unlock reuses the recipient key across slots and requires successful AEAD
+   authentication with `mdbx-vault-key-wrap:glitter-ml-kem-1024-v1`.
+4. The vault key wraps an independently random 256-bit data key from the first
+   epoch onward. HKDF-SHA-512 separates the root and epoch keys by vault, purpose
+   and epoch ID. Records, attachments, metadata and history use their respective
+   XChaCha20-Poly1305 keys. Field operations need no KEM or password derivation.
+   Rotation preserves previous epoch keys for existing ciphertext and clears
+   cached titles and leases. Enrollment and rotation preserve session deadlines.
 
 ## Client API
 
@@ -122,7 +141,8 @@ must be measured independently of KDF cost.
 Run focused tests with:
 
 ```text
-cargo test --release -p mdbx-core -p mdbx-storage -p mdbx-ffi glitter -- --test-threads=1
+cargo test --workspace glitter -- --test-threads=1
+cargo run --release -p mdbx-ffi --example glitter_benchmark -- 3000 3
 ```
 
 The suite exercises real 512 MiB password derivation, file creation, writes,
@@ -132,3 +152,24 @@ and a coherent header-reset attack. Synthetic lifecycle tests separately prove
 post-60-second browsing, normal idle/max expiry, separate disclosure freshness,
 lock/cache invalidation and session-generation cache binding. Optional biometric
 features need their own platform tests; no hardware guarantee is inferred here.
+
+### Desktop benchmark (2026-12-25)
+
+On Windows x86-64 (Core i7-12800HX, Rust 1.86 release), three runs with 3,000
+entries and pages of 200 gave the following medians for Glitter v4. Each run
+verified the updated password after editing and again after reopening with the
+backup credential. Times exclude UI and network.
+
+| Operation | Median |
+| --- | ---: |
+| Cold unlock, one credential | 4.26 s |
+| Unlock with the second of two credentials | 4.14 s |
+| Batch insert, 3,000 entries | 1.13 s |
+| First full title scan | 118.94 ms |
+| Update 50 entries | 22.86 ms |
+
+Cold unlock ranged from 3.88 to 5.35 seconds. Both unlock paths perform one
+512 MiB Argon2id derivation. Across 60 cached full scans (20 per run), nearest-rank
+P50 was 2.23 ms and P95 was 3.56 ms. These scans measure title cache reuse.
+Mobile performance and concurrent edits during remote key rotation need separate
+validation.

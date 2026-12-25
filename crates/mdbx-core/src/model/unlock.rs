@@ -58,7 +58,7 @@ impl std::fmt::Display for UnlockMethodType {
 }
 
 /// 已配置的解锁方式记录。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnlockMethod {
     pub method_id: String,
     pub method_type: UnlockMethodType,
@@ -111,7 +111,8 @@ impl KdfParams {
 
     /// 根据 Tiga 模式选择密码解锁的 Argon2id 参数。
     ///
-    /// Power → 最高防护 (256 MiB, 10 iterations, 4 parallelism)
+    /// Glitter → ML-KEM 组合认证 (512 MiB, 10 iterations, 4 parallelism)
+    /// Power → 强防护 (256 MiB, 10 iterations, 4 parallelism)
     /// Multi → 平衡默认  (64 MiB, 3 iterations, 2 parallelism)
     /// Sky   → 快速轻便  (8 MiB, 1 iterations, 1 parallelism)
     pub fn for_password_with_mode(mode: TigaMode) -> Self {
@@ -173,11 +174,11 @@ impl KdfParams {
             && self.output_len == required.output_len
     }
 
-    /// Glitter-v1's supported resource budget, not merely a strength floor.
+    /// Exact resource budget for the Glitter ML-KEM profile.
     /// Imported parameters are unauthenticated until after derivation, so
     /// accepting arbitrarily "stronger" values permits memory/CPU exhaustion.
     /// Future budgets require an explicit new version rather than silent growth.
-    pub fn is_supported_glitter_v1(&self) -> bool {
+    pub fn is_supported_glitter_kdf(&self) -> bool {
         let supported = Self::for_password_with_mode(TigaMode::Glitter);
         self.algorithm == supported.algorithm
             && self.ops_limit == supported.ops_limit
@@ -197,11 +198,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glitter_v1_supported_budget_is_exact_and_separate_from_strength() {
+    fn glitter_supported_budget_is_exact_and_separate_from_strength() {
         let mut supported = KdfParams::for_password_with_mode(TigaMode::Glitter);
         for length in [16, 32, 64] {
             supported.salt = vec![5; length];
-            assert!(supported.is_supported_glitter_v1());
+            assert!(supported.is_supported_glitter_kdf());
         }
         for field in ["memory", "iterations", "parallelism", "output", "salt"] {
             let mut excessive = supported.clone();
@@ -212,14 +213,14 @@ mod tests {
                 "output" => excessive.output_len = u32::MAX,
                 _ => excessive.salt = vec![5; 65],
             }
-            assert!(!excessive.is_supported_glitter_v1(), "{field}");
+            assert!(!excessive.is_supported_glitter_kdf(), "{field}");
             if field != "output" {
                 assert!(excessive.meets_mode_strength(TigaMode::Glitter));
             }
         }
         for length in [0, 15] {
             supported.salt = vec![5; length];
-            assert!(!supported.is_supported_glitter_v1());
+            assert!(!supported.is_supported_glitter_kdf());
         }
         for mode in [TigaMode::Sky, TigaMode::Multi, TigaMode::Power] {
             let mut stronger = KdfParams::for_password_with_mode(mode);

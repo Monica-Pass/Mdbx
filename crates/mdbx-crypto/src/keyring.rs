@@ -1,5 +1,5 @@
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Sha256, Sha512};
 use zeroize::Zeroizing;
 
 use crate::error::{CryptoError, CryptoResult};
@@ -87,6 +87,44 @@ impl Keyring {
             metadata_subkey,
             history_subkey,
             integrity_subkey,
+        })
+    }
+
+    /// Glitter v4 separates root-level integrity and data-key epochs, with one
+    /// HKDF extract per key. Only expanded keys are used on the per-field path.
+    pub fn from_glitter_key(
+        key: &[u8],
+        vault_id: &[u8],
+        epoch_id: Option<&str>,
+    ) -> CryptoResult<Self> {
+        if key.len() != 32 || epoch_id == Some("") {
+            return Err(CryptoError::InvalidParameter(
+                "invalid Glitter key or epoch".into(),
+            ));
+        }
+        let hk = Hkdf::<Sha512>::new(Some(vault_id), key);
+        let derive = |purpose: &[u8]| -> CryptoResult<Zeroizing<Vec<u8>>> {
+            let mut out = Zeroizing::new(vec![0; 32]);
+            hk.expand_multi_info(
+                &[
+                    b"mdbx:glitter:v4:",
+                    purpose,
+                    b":",
+                    epoch_id.unwrap_or_default().as_bytes(),
+                ],
+                &mut out,
+            )
+            .map_err(|_| CryptoError::KeyDerivation("Glitter subkey".into()))?;
+            Ok(out)
+        };
+        Ok(Self {
+            unlock_key: Zeroizing::new(Vec::new()),
+            vault_key: Zeroizing::new(key.to_vec()),
+            record_subkey: derive(b"record")?,
+            attachment_subkey: derive(b"attachment")?,
+            metadata_subkey: derive(b"metadata")?,
+            history_subkey: derive(b"history")?,
+            integrity_subkey: derive(b"integrity")?,
         })
     }
 

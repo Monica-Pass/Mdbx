@@ -322,7 +322,7 @@ mod glitter_tests {
                     .unwrap()
                     .policy
                     .policy_version,
-                3
+                4
             );
         }
         let project = vault
@@ -330,7 +330,7 @@ mod glitter_tests {
             .unwrap();
         let entry = vault
             .create_entry(
-                project.project_id,
+                project.project_id.clone(),
                 "login".into(),
                 "account".into(),
                 r#"{"username":"alice","password":"verified secret"}"#.into(),
@@ -340,6 +340,20 @@ mod glitter_tests {
             .get_object_summary(entry.entry_id.clone())
             .unwrap()
             .is_some());
+        let attachment = vault
+            .create_attachment_with_content(
+                uuid::Uuid::new_v4().to_string(),
+                crate::MdbxAttachmentCreateRequest {
+                    attachment_id: uuid::Uuid::new_v4().to_string(),
+                    project_id: project.project_id,
+                    entry_id: Some(entry.entry_id.clone()),
+                    file_name: "example.txt".into(),
+                    media_type: None,
+                },
+                b"synthetic attachment".to_vec(),
+                crate::default_attachment_content_limits(),
+            )
+            .unwrap();
         drop(vault);
         assert!(
             !inspect_vault_migration(path.clone())
@@ -416,6 +430,7 @@ mod glitter_tests {
                 portable_device()
             )
             .is_err());
+        let primary_id = reopened.list_unlock_methods().unwrap()[0].method_id.clone();
         let original_session = reopened
             .conn
             .lock()
@@ -423,6 +438,18 @@ mod glitter_tests {
             .active_session()
             .unwrap()
             .clone();
+        let rotation = reopened.rotate_key_epoch(portable_device()).unwrap();
+        let after_rotation = reopened
+            .create_entry(
+                reopened
+                    .create_project("New epoch".into())
+                    .unwrap()
+                    .project_id,
+                "login".into(),
+                "After rotation".into(),
+                r#"{"username":"second","password":"new secret"}"#.into(),
+            )
+            .unwrap();
         reopened
             .setup_password_security_key_unlock(
                 "backup password".into(),
@@ -433,6 +460,14 @@ mod glitter_tests {
         {
             let conn = reopened.conn.lock().unwrap();
             let active = conn.active_session().unwrap();
+            assert_eq!(
+                conn.active_key_epoch_id(),
+                Some(rotation.active_epoch_id.as_str())
+            );
+            let slots = UnlockService::list_methods(&conn).unwrap();
+            assert_eq!(slots.len(), 2);
+            assert_eq!(slots[0].kdf_params_ct, slots[1].kdf_params_ct);
+            assert_ne!(slots[0].wrapped_vault_key_ct, slots[1].wrapped_vault_key_ct);
             assert_eq!(active.session_id, original_session.session_id);
             assert_eq!(
                 active.assurance.authenticated_at_unix_secs,
@@ -440,16 +475,75 @@ mod glitter_tests {
             );
         }
         drop(reopened);
-        let backup = open_vault_with_password_security_key_and_device_context(
-            path.clone(),
-            "backup password".into(),
-            vec![9; 32],
-            "test".into(),
-            portable_device(),
-        )
-        .unwrap();
-        assert!(backup.get_object_summary(entry.entry_id).unwrap().is_some());
+        let open = |password: &str, byte| {
+            open_vault_with_password_security_key_and_device_context(
+                path.clone(),
+                password.into(),
+                vec![byte; 32],
+                "test".into(),
+                portable_device(),
+            )
+        };
+        assert!(open("correct password", 9).is_err());
+        assert!(open("backup password", 7).is_err());
+        let verify_epochs = |vault: &MdbxVault| {
+            for (id, secret) in [
+                (&entry.entry_id, "verified secret"),
+                (&after_rotation.entry_id, "new secret"),
+            ] {
+                let object = vault.reveal_object(id.clone()).unwrap().object.unwrap();
+                let payload: serde_json::Value =
+                    serde_json::from_str(&object.payload_json).unwrap();
+                assert_eq!(payload["password"], secret);
+            }
+            let id = &attachment.attachment.attachment_id;
+            assert_eq!(
+                vault.read_attachment_content(id.clone(), 1024).unwrap(),
+                b"synthetic attachment"
+            );
+            let commit = vault
+                .get_commit_history(attachment.commit_id.clone())
+                .unwrap()
+                .unwrap();
+            assert!(!commit.legacy);
+            assert_eq!(commit.operation_kind.as_deref(), Some("attachment-create"));
+            assert!(commit
+                .changes
+                .iter()
+                .any(|change| change.object_type == "attachment"
+                    && &change.object_id == id
+                    && change.action == "change"
+                    && change.fields.iter().any(|field| field == "content")));
+        };
+        let backup = open("backup password", 9).unwrap();
+        verify_epochs(&backup);
+        {
+            let mut conn = backup.conn.lock().unwrap();
+            let mut expired = conn.active_session().unwrap().clone();
+            expired.assurance.authenticated_at_unix_secs -= 7201;
+            conn.attach_session(expired);
+        }
+        assert!(backup.get_object_summary(entry.entry_id.clone()).is_err());
+        assert!(backup.rotate_key_epoch(portable_device()).is_err());
         drop(backup);
+        let primary = open("correct password", 7).unwrap();
+        verify_epochs(&primary);
+        let backup_id = primary
+            .list_unlock_methods()
+            .unwrap()
+            .into_iter()
+            .find(|method| method.method_id != primary_id)
+            .unwrap()
+            .method_id;
+        primary
+            .remove_unlock_method(backup_id, portable_device())
+            .unwrap();
+        assert!(primary
+            .remove_unlock_method(primary_id, portable_device())
+            .is_err());
+        drop(primary);
+        assert!(open("backup password", 9).is_err());
+        verify_epochs(&open("correct password", 7).unwrap());
         // Even coherently replacing mode/version/extension cannot bypass the
         // authenticated header. No-context legacy open must not gain access.
         let raw = rusqlite::Connection::open(&path).unwrap();

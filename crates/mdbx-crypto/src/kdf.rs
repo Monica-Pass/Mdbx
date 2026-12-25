@@ -5,8 +5,8 @@ use crate::error::{CryptoError, CryptoResult};
 
 /// Argon2id 参数配置。
 ///
-/// 根据 Tiga 安全模式提供三档预设。
-#[derive(Debug, Clone)]
+/// 根据 Tiga 安全模式提供四档预设。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Argon2Params {
     pub memory_kib: u32,
     pub iterations: u32,
@@ -24,7 +24,7 @@ impl Argon2Params {
             output_len: 32,
         }
     }
-    /// Power 模式 — 最高防护。
+    /// Power 模式 — 强防护。
     /// 高内存 + 高迭代，最大限度抵御离线暴力破解。
     pub fn power() -> Self {
         Self {
@@ -81,9 +81,20 @@ pub fn derive_key(
     let argon2 = Argon2::new(argon2::Algorithm::Argon2id, Version::V0x13, argon2_params);
 
     let mut output = Zeroizing::new(vec![0u8; params.output_len]);
-    argon2
-        .hash_password_into(credential, salt, &mut output)
-        .map_err(|e| CryptoError::KeyDerivation(format!("Argon2id hashing failed: {}", e)))?;
+    if params == &Argon2Params::glitter() {
+        // Reserve the full budget once. Return an error on allocation failure,
+        // and wipe the memory-hard working set on success and on error.
+        let count = argon2.params().block_count();
+        let mut memory = Zeroizing::new(Vec::<argon2::Block>::new());
+        memory.try_reserve_exact(count).map_err(|_| {
+            CryptoError::KeyDerivation("unable to allocate Glitter Argon2id memory".into())
+        })?;
+        memory.resize_with(count, argon2::Block::default);
+        argon2.hash_password_into_with_memory(credential, salt, &mut output, memory.as_mut_slice())
+    } else {
+        argon2.hash_password_into(credential, salt, &mut output)
+    }
+    .map_err(|e| CryptoError::KeyDerivation(format!("Argon2id hashing failed: {}", e)))?;
 
     Ok(output)
 }

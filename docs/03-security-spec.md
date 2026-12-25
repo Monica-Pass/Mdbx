@@ -1,6 +1,6 @@
 # MDBX Security Specification
 
-> The three profiles here use policy v2. See the [Glitter policy v3 contract](TIGA-GLITTER.md) for its separate scope. [Monica Android](android/README.md) exposes Sky, Multi and Power.
+> The three profiles here use policy v2. See the [Glitter policy v4 contract](TIGA-GLITTER.md) for ML-KEM-1024 and its key-file requirements. [Monica Android](android/README.md) exposes Sky, Multi and Power.
 
 Version: `MDBX-1-DRAFT`
 

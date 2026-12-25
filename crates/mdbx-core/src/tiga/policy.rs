@@ -6,7 +6,7 @@ use crate::model::UnlockMethodType;
 
 pub const TIGA_POLICY_VERSION: u32 = 2;
 /// Version 2 profiles remain frozen; Glitter is a separately gated contract.
-pub const GLITTER_POLICY_VERSION: u32 = 3;
+pub const GLITTER_POLICY_VERSION: u32 = 4;
 
 #[cfg(test)]
 #[test]
@@ -15,7 +15,7 @@ fn glitter_policy_is_portable_with_power_egress_and_no_weak_exceptions() {
     let mut power = TigaMode::Power.policy();
     assert_eq!(power.policy_version, 2);
     power.profile = TigaMode::Glitter;
-    power.policy_version = 3;
+    power.policy_version = 4;
     power.unlock.portable_unlock_allowed = true;
     power.session = TigaMode::Multi.policy().session;
     power.recovery = TigaMode::Multi.policy().recovery;

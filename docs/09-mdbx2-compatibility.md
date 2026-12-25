@@ -11,6 +11,7 @@ The third file generation preserves **4ever And 4ever** through direct, transact
 - A failed migration MUST leave the original format marker and data unchanged.
 - Schema migration MUST NOT implicitly rotate keys or re-encrypt the entire vault.
 - Unknown formats or critical extensions MUST prevent writable open.
+- The retired experimental Glitter policy v3 uses the unsupported critical extension `tiga-glitter-v1`. Reject it before writable open or migration. [Glitter v4](TIGA-GLITTER.md) requires a new vault with `tiga-glitter-ml-kem-1024-v1`.
 
 Older clients must not write upgraded files. The reader and writer floors below apply to the resulting vault, not to supported migration inputs.
 

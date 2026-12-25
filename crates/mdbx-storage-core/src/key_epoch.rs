@@ -54,14 +54,8 @@ impl KeyEpochService {
             context,
             || {
                 let new_epoch_id = Uuid::new_v4().to_string();
-                let new_epoch_key =
-                    Zeroizing::new(aead::generate_key().map_err(StorageError::Crypto)?);
-                let wrapped = aead::encrypt(
-                    vault_key.as_slice(),
-                    new_epoch_key.as_slice(),
-                    &random_epoch_wrap_aad(vault_id.as_bytes(), &new_epoch_id),
-                )
-                .map_err(StorageError::Crypto)?;
+                let wrapped =
+                    Self::new_wrapped_epoch(&vault_key, vault_id.as_bytes(), &new_epoch_id)?;
                 let rotated_at = chrono::Utc::now().to_rfc3339();
                 Self::rotate_inner(conn, ctx, &new_epoch_id, &wrapped, &rotated_at)
             },
@@ -72,6 +66,19 @@ impl KeyEpochService {
             return Err(error);
         }
         Ok(result)
+    }
+
+    pub(crate) fn new_wrapped_epoch(
+        vault_key: &[u8],
+        vault_id: &[u8],
+        epoch_id: &str,
+    ) -> StorageResult<Vec<u8>> {
+        let epoch_key = Zeroizing::new(aead::generate_key()?);
+        Ok(aead::encrypt(
+            vault_key,
+            &epoch_key,
+            &random_epoch_wrap_aad(vault_id, epoch_id),
+        )?)
     }
 
     fn rotate_inner(
